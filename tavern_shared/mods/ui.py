@@ -32,7 +32,7 @@ from tavern_shared.mods.modlist import (
 )
 from tavern_shared.mods.pins import _parse_pin_entry, add_pin, list_pinned, remove_pin
 from tavern_shared.mods.repos import (
-    _is_default, _source_display, add_repo, fetch_indexes, is_own_mod, list_repos, mod_repo_url,
+    _is_official, _source_display, add_repo, fetch_indexes, is_own_mod, list_repos, mod_repo_url,
     remove_repo,
 )
 from tavern_shared.mods.resolve import _fetch_manifest, resolve_mod_by_id
@@ -92,7 +92,7 @@ def _bind_tree(widget, sequence, handler):
 
 
 def source_label(source_repo):
-    return "Modding Tavern" if _is_default(source_repo) else _source_display(source_repo)
+    return "Modding Tavern" if _is_official(source_repo) else _source_display(source_repo)
 
 
 class _Dialog(tk.Toplevel):
@@ -804,7 +804,7 @@ class ModSourcesWindow(_Dialog):
         self._repos = list_repos(load_cfg())
         self._listbox.delete(0, tk.END)
         for url in self._repos:
-            tag = "  (default, always on)" if _is_default(url) else ""
+            tag = "  (Modding Tavern, always on)" if _is_official(url) else ""
             self._listbox.insert(tk.END, _source_display(url) + tag)
 
     def _on_add(self):
@@ -835,9 +835,9 @@ class ModSourcesWindow(_Dialog):
         if not sel:
             return
         url = self._repos[sel[0]]
-        if _is_default(url):
+        if _is_official(url):
             messagebox.showinfo("Can't remove",
-                "The Modding Tavern source can't be removed.", parent=self)
+                "The Modding Tavern's own sources can't be removed.", parent=self)
             return
         if not messagebox.askyesno("Remove source",
                 f"Remove this source?\n\n{url}", parent=self):

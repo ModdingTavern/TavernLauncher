@@ -10,7 +10,7 @@ from tavern_shared.mods.install import (
 )
 from tavern_shared.mods.pins import _parse_pin_entry
 from tavern_shared.mods.repos import (
-    DEFAULT_REPO, _repo_shorthand, _user_repos, clashes, replacement_of_unlisted, unwithdrawn,
+    OFFICIAL_REPOS, _repo_shorthand, _user_repos, clashes, replacement_of_unlisted, unwithdrawn,
     withdrawal_for,
 )
 from tavern_shared.mods.resolve import (
@@ -32,7 +32,7 @@ def export_modlist(game_dir, cfg, target, pin_versions=False):
                  if u["enabled"]]
     return {
         "schema": MODLIST_SCHEMA,
-        "repos": sorted({_repo_shorthand(DEFAULT_REPO), *_user_repos(cfg)}),
+        "repos": sorted({*(_repo_shorthand(u) for u in OFFICIAL_REPOS), *_user_repos(cfg)}),
         "mods": entries,
         "untracked": untracked,
     }

@@ -28,4 +28,4 @@ Install mods with the server launcher's Mod Manager while the server is stopped.
 
 ## Mod Sources
 
-Mods come from the Modding Tavern's list by default. To add another source, open Get Mods, click "Manage Sources" and paste the repository's raw URL. Only add sources you trust: the Modding Tavern doesn't check them.
+Mods come from the Modding Tavern's own sources: its mod site, mods.townshiptale.dev, and the TavernMods repo on GitHub. Both are always on, and where they list the same mod, the site's wins. To add another source, open Get Mods, click "Manage Sources" and paste the repository's raw URL. Only add sources you trust: the Modding Tavern doesn't check them.
