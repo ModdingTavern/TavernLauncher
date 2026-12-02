@@ -19,7 +19,8 @@ from tavern_shared.mods.layout import (
 from tavern_shared.mods.manifest import _manifest_from_dict, parity_required, runs_in_scene
 from tavern_shared.mods.pins import _parse_pin_entry
 from tavern_shared.mods.repos import (
-    _norm, _repo_shorthand, clashes, replacement_for, replacement_of_unlisted, withdrawal_for,
+    _norm, _repo_shorthand, clashes, replacement_for, replacement_of_unlisted, unwithdrawn,
+    withdrawal_for,
 )
 from tavern_shared.mods.resolve import (
     _fetch_manifest, _index_source, resolve_dependencies,
@@ -156,9 +157,10 @@ def plan_join(game_dir, server_mods, index, repo_bases, pinned=None, declined=No
                                   f"runs, so they can't both load")
             continue
         if version is not None and (w := withdrawal_for(index, mod_id, version)) is not None:
-            _warn(f"pinned mod '{mod_id}' {version} has been withdrawn ({w.reason}); using its "
-                  f"latest instead.")
-            version = None
+            latest = unwithdrawn(index, mod_id, version)
+            _warn(f"pinned mod '{mod_id}' {version} has been withdrawn ({w.reason}); using "
+                  f"{latest or 'its latest'} instead.")
+            version = latest
         exact_pin[mod_id] = version
         if mod_id in reason:
             continue

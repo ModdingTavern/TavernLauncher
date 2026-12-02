@@ -1401,7 +1401,7 @@ class ModManagerWindow(ModListWindow):
             lines.append("Replaced since this modlist was made, so the new mod is used:")
             lines += [f"  • {old_id} → {new_id}" for old_id, new_id in plan.replaced]
         if plan.withdrawn:
-            lines.append("Withdrawn since this modlist was made, so the latest version is used:")
+            lines.append("Withdrawn since this modlist was made, so the latest of its major (or of the mod) is used:")
             lines += [f"  • {mid} {v}: {why}" for mid, v, why in plan.withdrawn]
         if plan.clashes:
             lines.append("Don't work together, but are both in this modlist:")

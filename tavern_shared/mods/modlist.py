@@ -10,7 +10,8 @@ from tavern_shared.mods.install import (
 )
 from tavern_shared.mods.pins import _parse_pin_entry
 from tavern_shared.mods.repos import (
-    DEFAULT_REPO, _repo_shorthand, _user_repos, clashes, replacement_of_unlisted, withdrawal_for,
+    DEFAULT_REPO, _repo_shorthand, _user_repos, clashes, replacement_of_unlisted, unwithdrawn,
+    withdrawal_for,
 )
 from tavern_shared.mods.resolve import (
     _fetch_manifest, _index_source, resolve_dependencies, resolve_mod_by_id,
@@ -47,7 +48,7 @@ class ImportPlan:
     target: str
     no_build: list          # [(mod_id, version)] left out: no build for target
     replaced: list = field(default_factory=list)   # [(old id, new id)] swapped in
-    withdrawn: list = field(default_factory=list)  # [(id, version, reason)] taken at the latest instead
+    withdrawn: list = field(default_factory=list)  # [(id, version, reason)] swapped by unwithdrawn
     clashes: list = field(default_factory=list)    # [Incompatibility] among what it installs
 
     @property
@@ -59,8 +60,8 @@ def import_modlist(modlist, index, repo_bases, target, game_dir=None):
     """Resolves `mods` through the importer's own repos only; the file's
     `repos` is never fetched from. An entry with no `target` build is left
     out, so a server can import a client's list. An entry for a replaced mod
-    takes its replacement's latest, and one for a withdrawn version the mod's
-    latest. Library conflicts surface here, before anything is confirmed;
+    takes its replacement's latest, and one for a withdrawn version its
+    major's latest, else the mod's latest. Library conflicts surface here, before anything is confirmed;
     mods that don't work together only warn."""
     if modlist.get("schema") != MODLIST_SCHEMA:
         raise ModManagerError(
@@ -75,7 +76,7 @@ def import_modlist(modlist, index, repo_bases, target, game_dir=None):
             mod_id, version = rep.by, None
         if version and (w := withdrawal_for(index, mod_id, version)) is not None:
             withdrawn.append((mod_id, version, w.reason))
-            version = None
+            version = unwithdrawn(index, mod_id, version)
         prefer = _index_source(index, mod_id, repo_bases, version)
         try:
             root = (_fetch_manifest(repo_bases, mod_id, version, prefer) if version

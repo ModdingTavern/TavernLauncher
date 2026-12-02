@@ -207,6 +207,18 @@ def withdrawal_for(index, mod_id, version, source_repo=None):
     return next((w for w in ws if _is_default(w.source_repo)), ws[0] if ws else None)
 
 
+def unwithdrawn(index, mod_id, version):
+    """What a pin on a withdrawn version means: its major's highest listed
+    version, else None for the mod's latest. Withdrawn versions are never
+    listed, so neither is one. Twin of TavernLib's ModReconciler.Unwithdraw."""
+    try:
+        major = _parse_version(version)[0]
+    except ModManagerError:
+        return None
+    return max((s.highest() for s in index if s.id == mod_id and s.major == major),
+               key=_parse_version, default=None)
+
+
 def _below(version, first_working):
     try:
         return first_working is None or _parse_version(version) < _parse_version(first_working)
