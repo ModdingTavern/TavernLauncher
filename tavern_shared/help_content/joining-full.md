@@ -50,22 +50,22 @@ If you installed the game in another directory, point it to the .exe in that fol
 To ensure private servers were possible, a few patches and mods are needed to your base game files. <br>
 TavernLauncher has this process built-in to simplify it as much as possible for you. <br>
 
-Inside of the application, you will notice two buttons are flashing: <br>
-- Patch <br>
-- Mods
+Inside of the application, you will notice the "Setup" button is flashing (if you haven't set up already). <br>
+Click "Setup", then click "Automatic Setup". This installs the following, in order:
 
-First, click "Patch". <br>
-This will prepare your game files for allowing connections towards private servers by modding some code.
-
-Second, click "Mods". <br>
-This will open a mods window that contains the mods required to run the infrastructure of The Modding Tavern.
-Click "Install" on each of the following in order:
-
+- **Patch** — Prepares your game files for connecting to private servers by modding some code.
 - **MelonLoader** — This is the modding platform that will inject all the mods into your game, this is the base requirement for all changes. This is a 3rd party application not managed by us.
 - **TavernLib** — This is the driving power behind The Modding Tavern and contains the needed bridges to restore private servers.
-- **TavernVoice** - An optional but highly recommended mod that will allow proximity voice chat inside the game, since the official service was retired. It replaces CircuitsVoiceChat, which is no longer maintained, and removes it when installed. (Credits to [CircuitLord](https://github.com/CircuitLord))
 
-That's it. If the buttons have stopped flashing you should be on the latest versions of everything that's needed.
+You can also click "Install" on each row yourself, in that order. If a download keeps failing (some networks and antivirus block it),
+the Setup window offers step-by-step instructions to do it in your browser instead.
+
+That's it. If the Setup button has stopped flashing you should be on the latest versions of everything that's needed.
+
+### Optional mods
+
+Install optional mods from "Mod Manager" → "Get Mods".
+When you join a server, the launcher first matches your mods to the server's. See [Mods](page:mods).
 
 ## Essentials
 

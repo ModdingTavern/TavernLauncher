@@ -1,31 +1,24 @@
-"""
-Mod installation logic (MelonLoader, TavernLib, TavernVoice, TavernEssentials)
-shared by both apps -- both need Install/Update buttons for the same mods,
-and this was previously duplicated near-verbatim between att_client.py
-and att_server.py. Client's copies used throughout (diff confirmed only
-cosmetic drift against the server's).
-"""
+"""MelonLoader and TavernLib, as both apps' Setup windows install them.
+Community mods go through tavern_shared.mods."""
 import os
-import sys
 import time
-import html
 import json
-import re
 import shutil
 import socket
-import hashlib
 import threading
 import tempfile
 import zipfile
+import zlib
 import struct
 import contextlib
+import ssl
 import urllib.request
 import urllib.error
-import urllib.parse
 import http.client
 from urllib.parse import urlparse
 
-from tavern_shared.paths import _app_dir, _sha256_file
+from tavern_shared.paths import _sha256_file
+from tavern_shared.bundled import bundled_tag, usable_payload
 
 MELONLOADER_ZIP_URLS = {
     "x64": "https://github.com/LavaGang/MelonLoader/releases/latest/download/MelonLoader.x64.zip",
@@ -42,6 +35,11 @@ TAVERNLIB_FILENAME = "TavernLib.dll"
 MODS_META_FILENAME = ".tavern_mods_meta.json"
 
 
+class DownloadError(RuntimeError):
+    """A failure on the network's side, which Setup retries and answers with
+    the manual-install route; a local failure gets neither."""
+
+
 def _mods_meta_path(game_dir):
     return os.path.join(game_dir, MODS_META_FILENAME)
 
@@ -55,11 +53,34 @@ def _load_mod_meta(game_dir):
 
 
 def _save_mod_meta(game_dir, meta):
+    # Atomic: both launchers read it, and a half-written one reads as {}.
+    path = _mods_meta_path(game_dir)
+    tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(_mods_meta_path(game_dir), "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(meta, f)
+        os.replace(tmp, path)
     except Exception:
-        pass
+        try: os.remove(tmp)
+        except OSError: pass
+
+
+def _update_mod_meta(game_dir, changes, drop=()):
+    """Re-reads first, so two launchers sharing a game folder keep each
+    other's fields."""
+    meta = _load_mod_meta(game_dir)
+    meta.update(changes)
+    for key in drop:
+        meta.pop(key, None)
+    _save_mod_meta(game_dir, meta)
+    return meta
+
+
+def _record_source(changes, drop, component, from_bundle):
+    if from_bundle:
+        changes[f"{component}_source"] = "bundled"
+    else:
+        drop.append(f"{component}_source")
 
 
 def _get_redirect_location(url, timeout=10):
@@ -84,12 +105,9 @@ def _get_redirect_location(url, timeout=10):
             conn.close()
 
 
-def _get_melonloader_latest_tag():
-    """Reads the current MelonLoader release tag (e.g. 'v0.7.3') from the
-    redirect target of its 'latest' download alias — no GitHub API call,
-    no rate limit, and no need to download the (large) release zip."""
-    loc = _get_redirect_location(
-        "https://github.com/LavaGang/MelonLoader/releases/latest/download/MelonLoader.x64.zip")
+def _get_latest_release_tag(url):
+    """The tag a GitHub 'latest' download alias redirects to (e.g. 'v1.5.1')."""
+    loc = _get_redirect_location(url)
     if not loc:
         return None
     # .../releases/download/v0.7.3/MelonLoader.x64.zip -> "v0.7.3"
@@ -100,15 +118,26 @@ def _get_melonloader_latest_tag():
         return None
 
 
+def _get_melonloader_latest_tag():
+    return _get_latest_release_tag(MELONLOADER_ZIP_URLS["x64"])
+
+
 def _fetch_remote_fingerprint(url, timeout=10):
-    """A lightweight 'has this file changed' check — HEAD for ETag (falls
-    back to Last-Modified, then Content-Length), without downloading the
-    file. Needed for TavernLib specifically because its releases stay on a
-    single tag name that never changes, so tag comparison can't detect
-    updates the way it can for MelonLoader."""
+    """'Has this file changed?' without downloading it: the ETag, else
+    Last-Modified, else the size. Unlike the tag, it catches a re-upload."""
     def _read(resp):
         h = resp.headers
-        return h.get("ETag") or h.get("Last-Modified") or h.get("Content-Length") or ""
+        fp = h.get("ETag") or h.get("Last-Modified")
+        if fp:
+            return fp
+        # A ranged GET's Content-Length is its 1-byte slice; the full size,
+        # which an install records, is in Content-Range.
+        content_range = h.get("Content-Range") or ""
+        if "/" in content_range:
+            total = content_range.rsplit("/", 1)[1].strip()
+            if total.isdigit():
+                return total
+        return h.get("Content-Length") or ""
     with _force_ipv4():
         req = urllib.request.Request(url, method="HEAD",
             headers={"User-Agent": "TavernLauncher/1.0"})
@@ -154,432 +183,34 @@ def _tavernlib_installed(game_dir):
     return os.path.isfile(os.path.join(game_dir, "Plugins", TAVERNLIB_FILENAME))
 
 
-TAVERNESSENTIALS_REPO = "ModdingTavern/TavernEssentials"
-TAVERNESSENTIALS_FILENAME = "TavernEssentials.dll"
-TAVERNESSENTIALS_DEST_DIR = "Mods"
-
-
-def _get_tavernessentials_latest_tag():
-    loc = _get_redirect_location(f"https://github.com/{TAVERNESSENTIALS_REPO}/releases/latest")
-    if not loc:
-        return None
-    return loc.rstrip("/").split("/")[-1]
-
-
-def _tavernessentials_bundled_path():
-    """The copy shipped in Patch/. TavernEssentials.dll is used if it's there,
-    but a versioned name like TavernEssentials-v1.2.dll is accepted too."""
-    patch_dir = os.path.join(_app_dir(), "Patch")
-    exact = os.path.join(patch_dir, TAVERNESSENTIALS_FILENAME)
-    if os.path.isfile(exact):
-        return exact
-    try:
-        for name in sorted(os.listdir(patch_dir)):
-            low = name.lower()
-            if low.startswith("tavernessentials") and low.endswith(".dll"):
-                return os.path.join(patch_dir, name)
-    except OSError:
-        pass
-    return None
-
-
-def _tavernessentials_installed(game_dir):
-    return os.path.isfile(os.path.join(game_dir, TAVERNESSENTIALS_DEST_DIR, TAVERNESSENTIALS_FILENAME))
-
-
-def _tavernessentials_status(game_dir):
-    """'missing', 'outdated', 'unknown' or 'current', same as the other mods."""
-    if not _tavernessentials_installed(game_dir):
-        return "missing"
-    installed_tag = _load_mod_meta(game_dir).get("tavernessentials_tag")
-    if not installed_tag or installed_tag.startswith("bundled:"):
-        return "unknown"
-    try:
-        latest = _get_tavernessentials_latest_tag()
-    except Exception:
-        return "unknown"
-    if not latest:
-        return "unknown"
-    return "current" if latest == installed_tag else "outdated"
-
-
-def _release_asset_urls_from_page(repo, tag):
-    """Every file attached to a release, whatever it's called, read from the
-    release's asset list on github.com. Unlike the API this has no tight rate limit."""
-    req = urllib.request.Request(
-        f"https://github.com/{repo}/releases/expanded_assets/{tag}",
-        headers={"User-Agent": "TavernLauncher/1.0"})
-    with _force_ipv4():
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            page = resp.read().decode("utf-8", "replace")
-    return ["https://github.com" + html.unescape(path)
-            for path in re.findall(r'href="(/[^"]+/releases/download/[^"]+)"', page)]
-
-
-def _release_asset_urls_from_api(repo, tag):
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
-        headers={"User-Agent": "TavernLauncher/1.0", "Accept": "application/vnd.github+json"})
-    with _force_ipv4():
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            release = json.load(resp)
-    return [a["browser_download_url"] for a in release.get("assets", []) if a.get("browser_download_url")]
-
-
-def _release_zip_urls(repo, tag, prefer):
-    """The .zip files attached to a release, whatever they're named, with any
-    whose name contains `prefer` tried first. The release page is read first;
-    the rate limited API is only asked if that finds nothing that works out."""
-    def name_of(u):  # just the file name -- the URL path also contains the repo name
-        return urllib.parse.unquote(urlparse(u).path.rsplit("/", 1)[-1]).lower()
-    seen = set()
-    for lookup in (_release_asset_urls_from_page, _release_asset_urls_from_api):
-        try:
-            urls = lookup(repo, tag)
-        except Exception:
-            continue
-        zips = [u for u in urls if name_of(u).endswith(".zip")]
-        zips.sort(key=lambda u: prefer not in name_of(u))
-        for u in zips:
-            if u not in seen:
-                seen.add(u)
-                yield u
-
-
-def _tavernessentials_zip_urls(tag):
-    prefer = os.path.splitext(TAVERNESSENTIALS_FILENAME)[0].lower()
-    return _release_zip_urls(TAVERNESSENTIALS_REPO, tag, prefer)
-
-
-def _fetch_tavernessentials_dll(url, on_progress, have_bundled):
-    """Downloads one release zip and returns TavernEssentials.dll's bytes."""
-    tmp_zip = os.path.join(tempfile.gettempdir(), "tavern_tavernessentials_dl.zip")
-    try:
-        if have_bundled:
-            _download_with_progress(url, tmp_zip, on_progress, connect_timeout=8, max_total_seconds=15)
-        else:
-            _download_with_progress(url, tmp_zip, on_progress)
-        on_progress("Extracting TavernEssentials…")
-        with _open_zip_with_retry(tmp_zip) as zf:
-            match = _find_zip_entry(zf, TAVERNESSENTIALS_FILENAME)
-            if not match:
-                raise RuntimeError(f"The downloaded release zip didn't contain {TAVERNESSENTIALS_FILENAME}.")
-            return zf.read(match)
-    finally:
-        try: os.remove(tmp_zip)
-        except Exception: pass
-
-
-def _install_tavernessentials(game_dir, on_progress):
-    """Fetches the latest release from GitHub and puts TavernEssentials.dll in
-    Mods/. Falls back to the copy in Patch/ if GitHub can't be reached or the
-    download doesn't work out. Returns 'current' if the DLL on GitHub is
-    identical to the one already installed (nothing is rewritten), else 'installed'."""
-    bundled = _tavernessentials_bundled_path()
-
-    tag = None
-    try: tag = _get_tavernessentials_latest_tag()
-    except Exception: pass
-
-    dll_bytes, last_error = None, None
-    if tag:  # no tag means GitHub isn't answering at all, so go straight to the fallback
-        started = time.time()
-        for url in _tavernessentials_zip_urls(tag):
-            try:
-                dll_bytes = _fetch_tavernessentials_dll(url, on_progress, bool(bundled))
-                break
-            except Exception as e:
-                last_error = e
-                if bundled and time.time() - started > 10:
-                    break  # slow failure, not a quick 404 -- don't keep the user waiting
-
-    if dll_bytes is None:
-        if not bundled:
-            detail = f"\n\n{last_error}" if last_error else ""
-            raise RuntimeError("Couldn't get TavernEssentials from GitHub, and no bundled "
-                               "copy was found in Patch/ either." + detail)
-        on_progress("Couldn't reach GitHub — using the version bundled with this launcher…")
-
-    dest_dir = os.path.join(game_dir, TAVERNESSENTIALS_DEST_DIR)
-    os.makedirs(dest_dir, exist_ok=True)
-    dest_path = os.path.join(dest_dir, TAVERNESSENTIALS_FILENAME)
-    if dll_bytes is not None:
-        expected_hash = hashlib.sha256(dll_bytes).hexdigest()
-        try:
-            unchanged = os.path.isfile(dest_path) and _sha256_file(dest_path) == expected_hash
-        except OSError:
-            unchanged = False
-        if unchanged:
-            meta = _load_mod_meta(game_dir)
-            meta["tavernessentials_tag"] = tag
-            _save_mod_meta(game_dir, meta)
-            return "current"
-        with open(dest_path, "wb") as f:
-            f.write(dll_bytes)
-    else:
-        expected_hash = _sha256_file(bundled)
-        shutil.copy2(bundled, dest_path)
-    # Controlled Folder Access can silently no-op a write; verify by reading back.
-    if not os.path.isfile(dest_path) or _sha256_file(dest_path) != expected_hash:
-        raise RuntimeError(
-            f"{TAVERNESSENTIALS_FILENAME} was written without any error, but checking it afterward "
-            "shows it doesn't match what was just downloaded/copied. This usually means "
-            "something on this PC silently blocked the write — most commonly Windows' "
-            "Controlled Folder Access, or antivirus real-time protection. Try adding an "
-            "exclusion for the game's install folder in Windows Security (or your "
-            "antivirus), or temporarily disabling Controlled Folder Access, then try again.")
-
-    meta = _load_mod_meta(game_dir)
-    meta["tavernessentials_tag"] = tag if dll_bytes is not None else "bundled:local"
-    _save_mod_meta(game_dir, meta)
-    return "installed"
-
-
-TAVERNVOICE_REPO = "Nyx12012/TavernVoice"
-
-
-# Two files, the way CircuitsVoiceChat shipped: the mod, and Concentus (the
-# Opus codec) as a shared library in UserLibs that other mods can use too.
-# Concentus comes first so the mod never lands without its codec.
-TAVERNVOICE_DESTINATIONS = {
-    "Concentus.dll": "UserLibs",
-    "TavernVoice.dll": "Mods",
-}
-
-
-# CircuitsVoiceChat was the optional voice mod before TavernVoice.
-# It's no longer maintained, and running it beside TavernVoice breaks voice (both
-# capture the mic and both replace the game's voice chat), so installing
-# TavernVoice removes it. Its Concentus.dll stays: it's the build TavernVoice
-# uses, and the hash below lets TavernVoice update it later as its own.
-CVC_DLL_PREFIX = "circuitsvoicechat"
-CVC_CONCENTUS_SHA256 = "b536a1e869d447147333864451c51ceab4804957857dd97914751fba32ebe0cc"
-
-
-def _circuitsvoicechat_leftovers(game_dir):
-    """Every CircuitsVoiceChat DLL in Mods/. Older kits shipped it under a
-    versioned name (CircuitsVoiceChat-v1.0.4.dll), sometimes beside the plain one."""
-    mods_dir = os.path.join(game_dir, "Mods")
-    try:
-        names = os.listdir(mods_dir)
-    except OSError:
-        return []
-    return [os.path.join(mods_dir, n) for n in sorted(names)
-            if n.lower().startswith(CVC_DLL_PREFIX) and n.lower().endswith(".dll")]
-
-
-def _remove_circuitsvoicechat(game_dir):
-    """Deletes every CircuitsVoiceChat DLL and returns their names. A DLL the
-    running game has loaded can't be deleted on Windows, so this raises with a
-    readable message instead of leaving both voice mods in place."""
-    removed = []
-    for path in _circuitsvoicechat_leftovers(game_dir):
-        try:
-            os.remove(path)
-        except OSError as e:
-            raise RuntimeError(
-                f"Couldn't remove {os.path.basename(path)} ({e.strerror or e}). Close the game "
-                "(and the server, if this machine runs one) and try again -- TavernVoice "
-                "and CircuitsVoiceChat can't be installed side by side.")
-        removed.append(os.path.basename(path))
-    meta = _load_mod_meta(game_dir)
-    if meta.pop("circuitsvoicechat_tag", None) is not None:
-        _save_mod_meta(game_dir, meta)
-    return removed
-
-
-def _concentus_is_ours(game_dir, path):
-    """UserLibs/Concentus.dll is only overwritten if TavernVoice or CVC put it there.
-    Any other copy belongs to some other mod, which may need its own version, so it's left alone."""
-    try:
-        digest = _sha256_file(path)
-    except OSError:
-        return False
-    return digest in (CVC_CONCENTUS_SHA256, _load_mod_meta(game_dir).get("tavernvoice_concentus_sha256"))
-
-
-def _get_tavernvoice_latest_tag():
-    loc = _get_redirect_location(f"https://github.com/{TAVERNVOICE_REPO}/releases/latest")
-    if not loc:
-        return None
-    return loc.rstrip("/").split("/")[-1]
-
-
-def _tavernvoice_bundled_paths():
-    """The copies shipped in Patch/ as {file name: path}: the mod plain or
-    versioned (TavernVoice-v2.0.0.dll), Concentus.dll as is. None unless both are there."""
-    patch_dir = os.path.join(_app_dir(), "Patch")
-    mod = os.path.join(patch_dir, "TavernVoice.dll")
-    if not os.path.isfile(mod):
-        mod = None
-        try:
-            for name in sorted(os.listdir(patch_dir)):
-                low = name.lower()
-                if low.startswith("tavernvoice") and low.endswith(".dll"):
-                    mod = os.path.join(patch_dir, name)
-                    break
-        except OSError:
-            pass
-    concentus = os.path.join(patch_dir, "Concentus.dll")
-    if mod and os.path.isfile(concentus):
-        return {"TavernVoice.dll": mod, "Concentus.dll": concentus}
-    return None
-
-
-def _tavernvoice_installed(game_dir):
-    return all(os.path.isfile(os.path.join(game_dir, subdir, name))
-               for name, subdir in TAVERNVOICE_DESTINATIONS.items())
-
-
-def _tavernvoice_status(game_dir):
-    """'missing', 'replace', 'outdated', 'unknown' or 'current'. 'replace'
-    means CircuitsVoiceChat is still installed: the row offers the switch and
-    the Mods button flashes until it's made. A TavernVoice.dll without
-    Concentus beside it, or one the launcher has no record of installing,
-    reads 'outdated' -- that's usually TavernVoice 1.x, copied in by hand,
-    which talks to a relay that no longer exists."""
-    if _circuitsvoicechat_leftovers(game_dir):
-        return "replace"
-    if not os.path.isfile(os.path.join(game_dir, TAVERNVOICE_DESTINATIONS["TavernVoice.dll"], "TavernVoice.dll")):
-        return "missing"
-    if not _tavernvoice_installed(game_dir):
-        return "outdated"
-    installed_tag = _load_mod_meta(game_dir).get("tavernvoice_tag")
-    if not installed_tag:
-        return "outdated"
-    if installed_tag.startswith("bundled:"):
-        return "unknown"
-    try:
-        latest = _get_tavernvoice_latest_tag()
-    except Exception:
-        return "unknown"
-    if not latest:
-        return "unknown"
-    return "current" if latest == installed_tag else "outdated"
-
-
-def _fetch_tavernvoice_files(url, on_progress, have_bundled):
-    """Downloads one release zip and returns {file name: bytes} for both files."""
-    tmp_zip = os.path.join(tempfile.gettempdir(), "tavern_tavernvoice_dl.zip")
-    try:
-        if have_bundled:
-            _download_with_progress(url, tmp_zip, on_progress, connect_timeout=8, max_total_seconds=15)
-        else:
-            _download_with_progress(url, tmp_zip, on_progress)
-        on_progress("Extracting TavernVoice...")
-        found = {}
-        with _open_zip_with_retry(tmp_zip) as zf:
-            for wanted in TAVERNVOICE_DESTINATIONS:
-                match = _find_zip_entry(zf, wanted)
-                if not match:
-                    raise RuntimeError(f"The downloaded release zip didn't contain {wanted}.")
-                found[wanted] = zf.read(match)
-        return found
-    finally:
-        try: os.remove(tmp_zip)
-        except Exception: pass
-
-
-def _install_tavernvoice(game_dir, on_progress):
-    """Same flow as TavernEssentials: the latest GitHub release, else the
-    copies in Patch/. CircuitsVoiceChat is removed once both files are in hand
-    and before either is written, so a failed download leaves the old voice
-    mod working and a locked CVC DLL stops the install before anything
-    changes. Returns (result, notes): result is 'current' if what's on GitHub matches
-    what's installed, else 'installed'; notes are short sentences for the status line
-    (CVC files removed, a foreign Concentus kept)."""
-    bundled = _tavernvoice_bundled_paths()
-
-    tag = None
-    try: tag = _get_tavernvoice_latest_tag()
-    except Exception: pass
-
-    files, last_error = None, None
-    if tag:
-        started = time.time()
-        prefer = "tavernvoice"
-        for url in _release_zip_urls(TAVERNVOICE_REPO, tag, prefer):
-            try:
-                files = _fetch_tavernvoice_files(url, on_progress, bool(bundled))
-                break
-            except Exception as e:
-                last_error = e
-                if bundled and time.time() - started > 10:
-                    break
-    from_github = files is not None
-
-    if not from_github:
-        if not bundled:
-            detail = f"\n\n{last_error}" if last_error else ""
-            raise RuntimeError("Couldn't get TavernVoice from GitHub, and no bundled "
-                               "copy was found in Patch/ either." + detail)
-        on_progress("Couldn't reach GitHub - using the version bundled with this launcher...")
-        files = {}
-        for name, path in bundled.items():
-            with open(path, "rb") as f:
-                files[name] = f.read()
-
-    notes = []
-    removed = _remove_circuitsvoicechat(game_dir)
-    if removed:
-        notes.append("Removed CircuitsVoiceChat (" + ", ".join(removed) + ").")
-
-    changed, concentus_ours = False, False
-    for name, subdir in TAVERNVOICE_DESTINATIONS.items():
-        dest_dir = os.path.join(game_dir, subdir)
-        os.makedirs(dest_dir, exist_ok=True)
-        dest_path = os.path.join(dest_dir, name)
-        expected_hash = hashlib.sha256(files[name]).hexdigest()
-        if os.path.isfile(dest_path):
-            try:
-                same= _sha256_file(dest_path) == expected_hash
-            except Exception:
-                same = False
-            if same:
-                concentus_ours = concentus_ours or name == "Concentus.dll"
-                continue
-            if name == "Concentus.dll" and not _concentus_is_ours(game_dir, dest_path):
-                notes.append("Kept the Concentus.dll already in UserLibs, another mod put it there.")
-                continue
-        with open(dest_path, "wb") as f:
-            f.write(files[name])
-        # Controlled Folder Access can silently no-op a write; verify by reading back.
-        if not os.path.isfile(dest_path) or _sha256_file(dest_path) != expected_hash:
-            raise RuntimeError(
-                f"{name} was written without any error, but checking it afterward "
-                "shows it doesn't match what was just downloaded/copied. This usually means "
-                "something on this PC silently blocked the write - most commonly Windows' "
-                "Controlled Folder Access, or antivirus real-time protection. Try adding an "
-                "exclusion for the game's install folder in Windows Security (or your "
-                "antivirus), or temporarily disabling Controlled Folder Access, then try again.")
-        changed = True
-        concentus_ours = concentus_ours or name == "Concentus.dll"
-
-    meta = _load_mod_meta(game_dir)
-    meta["tavernvoice_tag"] = tag if from_github else "bundled:local"
-    if concentus_ours:
-        meta["tavernvoice_concentus_sha256"] = hashlib.sha256(files["Concentus.dll"]).hexdigest()
-    _save_mod_meta(game_dir, meta)
-    return ("current" if from_github and not changed else "installed"), notes
+_ipv4_lock = threading.Lock()
+_ipv4_users = 0
+_ipv4_saved = None
 
 
 @contextlib.contextmanager
 def _force_ipv4():
-    """Temporarily makes socket.getaddrinfo only return IPv4 results.
-    Fixes a common real-world failure: a network where IPv6 is technically
-    configured but the actual route is dead/blackholed, so anything that
-    tries the (often-preferred) IPv6 address first just hangs instead of
-    failing over. Browsers and curl dodge this automatically by racing both
-    address families ("happy eyeballs"); plain urllib doesn't, so this
-    nudges it into only ever trying IPv4."""
-    _orig = socket.getaddrinfo
-    def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
-        return _orig(host, port, socket.AF_INET, type, proto, flags)
-    socket.getaddrinfo = _ipv4_only
+    """Makes socket.getaddrinfo return only IPv4 results while any caller is
+    inside. Fixes networks where IPv6 is configured but its route is dead:
+    plain urllib tries the preferred IPv6 address and hangs instead of
+    failing over, where browsers race both families. Process-wide (the lookup
+    can run on _urlopen_hard_timeout's thread), so reference-counted."""
+    global _ipv4_users, _ipv4_saved
+    with _ipv4_lock:
+        if _ipv4_users == 0:
+            _ipv4_saved = orig = socket.getaddrinfo
+
+            def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+                return orig(host, port, socket.AF_INET, type, proto, flags)
+            socket.getaddrinfo = _ipv4_only
+        _ipv4_users += 1
     try:
         yield
     finally:
-        socket.getaddrinfo = _orig
+        with _ipv4_lock:
+            _ipv4_users -= 1
+            if _ipv4_users == 0:
+                socket.getaddrinfo, _ipv4_saved = _ipv4_saved, None
 
 
 def _urlopen_hard_timeout(req, connect_timeout=20, socket_timeout=20):
@@ -602,7 +233,7 @@ def _urlopen_hard_timeout(req, connect_timeout=20, socket_timeout=20):
     t.start()
     t.join(connect_timeout)
     if t.is_alive():
-        raise RuntimeError(
+        raise DownloadError(
             f"Connecting to {urlparse(req.full_url).netloc} took too long and was "
             "abandoned. This usually means DNS resolution or the connection itself "
             "is hanging on this machine — often a VPN, a misconfigured router, or "
@@ -615,57 +246,170 @@ def _urlopen_hard_timeout(req, connect_timeout=20, socket_timeout=20):
     return result["resp"]
 
 
+_TIP_RETRY = "Try again — this often succeeds on a second attempt"
+_TIP_NETWORK = "Try a different network (a phone hotspot is a quick test)"
+_TIP_AV = "Temporarily disable antivirus/VPN and retry"
+_TIP_ADMIN = "Run the launcher as Administrator"
+_TIP_MANUAL = "Use Manual Install to download it in your browser instead"
+
+
+def _worth_trying(*tips):
+    return "Worth trying:\n" + "\n".join(f"  • {tip}" for tip in tips)
+
+
 def _download_with_progress(url, dest_path, on_progress,
-                             connect_timeout=20, max_total_seconds=90, chunk_size=1<<16):
+                             connect_timeout=20, max_total_seconds=1800, chunk_size=1<<16,
+                             require_length=False):
     """Downloads url to dest_path, reporting live progress and enforcing a
     real wall-clock cap on the whole operation — a plain urlopen timeout=
     only guards a single socket operation, so a connection that trickles
     data just fast enough to dodge that never trips it and looks like a
     permanent hang rather than a slow download. Returns the response
     headers on success (some callers use these, e.g. for an ETag). Raises
-    RuntimeError with a specific, actionable message on failure, and never
-    leaves a partially-downloaded file at dest_path."""
+    DownloadError with a specific, actionable message on failure, and never
+    leaves a partially-downloaded file at dest_path. Fewer bytes than
+    Content-Length is a failure (a cut connection ends the read loop like a
+    finished one); require_length refuses a response that has none."""
     start = time.time()
     req = urllib.request.Request(url, headers={"User-Agent": "TavernLauncher/1.0"})
     with _force_ipv4():
         try:
             resp = _urlopen_hard_timeout(req, connect_timeout=connect_timeout)
         except urllib.error.URLError as e:
-            raise RuntimeError(
-                f"Couldn't connect to {urlparse(url).netloc} — {getattr(e,'reason',e)}\n\n"
+            reason = getattr(e, "reason", e)
+            host = urlparse(url).netloc
+            if isinstance(reason, ssl.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(reason):
+                raise DownloadError(
+                    f"Couldn't verify {host}'s security certificate — {reason}\n\n"
+                    "This almost always means this machine's certificate store is out of "
+                    "date (common on a fresh or locked-down VPS), not a firewall or "
+                    "antivirus block.\n\n"
+                    "To tell which it is, run this in PowerShell:\n"
+                    "    Invoke-WebRequest https://github.com -UseBasicParsing | Select-Object StatusCode\n\n"
+                    "  • If it also fails, this machine can't trust GitHub. Run Windows "
+                    "Update, or in an elevated prompt run:\n"
+                    "        certutil -generateSSTFromWU roots.sst\n"
+                    "        certutil -addstore -f Root roots.sst\n"
+                    "    to refresh the root certificates, then retry.\n"
+                    "  • If it prints 200, the machine trusts GitHub but the launcher "
+                    "doesn't yet. Close and reopen the launcher; if it still fails, let "
+                    "us know in the Discord.")
+            raise DownloadError(
+                f"Couldn't connect to {host} — {reason}\n\n"
                 "This is usually a network/firewall/antivirus issue on this machine, "
-                "not something wrong with the launcher itself. Worth trying:\n"
-                "  • Run the launcher as Administrator\n"
-                "  • Temporarily disable antivirus/VPN and retry\n"
-                "  • Check whether a firewall is blocking outbound HTTPS for this app")
+                "not something wrong with the launcher itself. "
+                + _worth_trying(_TIP_ADMIN, _TIP_AV,
+                                "Check whether a firewall is blocking outbound HTTPS for this app"))
 
         total = resp.headers.get("Content-Length")
         total = int(total) if total and total.isdigit() else None
+        if require_length and total is None:
+            resp.close()
+            raise DownloadError(
+                f"{urlparse(url).netloc} answered without saying how large the file "
+                "is (no Content-Length). GitHub always sends one, so something "
+                "between this machine and GitHub — usually a proxy or security "
+                "software inspecting the connection — is rewriting the response. "
+                "Without the expected size, a cut-off download would be "
+                "undetectable, so nothing was downloaded.")
         downloaded = 0
+        # Each report is a Tk event: per whole percent, or per MB without a length.
+        last_pct, last_reported = -1, 0
         try:
             with resp, open(dest_path, "wb") as out:
                 while True:
                     if time.time() - start > max_total_seconds:
-                        raise RuntimeError(
-                            f"Download stalled for over {max_total_seconds}s — giving up. "
+                        raise DownloadError(
+                            f"Download stalled for over {max_total_seconds // 60} minutes — giving up. "
                             "The connection may be extremely slow, or something is "
                             "silently throttling it (security software, a captive "
                             "portal, etc.) rather than blocking it outright.")
-                    chunk = resp.read(chunk_size)
+                    try:
+                        chunk = resp.read(chunk_size)
+                    except (OSError, http.client.HTTPException) as e:
+                        # Only the read: a failed write is local, not a DownloadError.
+                        raise DownloadError(
+                            f"The connection to {urlparse(url).netloc} was cut "
+                            f"part-way through the download after {downloaded:,} "
+                            f"bytes ({type(e).__name__}: {e}).\n\n"
+                            "This is usually antivirus, a VPN, or a proxy "
+                            "interrupting the transfer rather than refusing it. "
+                            "Nothing was installed and nothing was changed.\n\n"
+                            + _worth_trying(_TIP_RETRY, _TIP_NETWORK, _TIP_AV, _TIP_MANUAL))
                     if not chunk:
                         break
                     out.write(chunk)
                     downloaded += len(chunk)
                     if total:
                         pct = int(downloaded * 100 / max(1, total))
-                        on_progress(f"Downloading… {pct}%  ({downloaded//1024:,} / {total//1024:,} KB)")
-                    else:
+                        if pct != last_pct:
+                            last_pct = pct
+                            on_progress(f"Downloading… {pct}%  ({downloaded//1024:,} / {total//1024:,} KB)")
+                    elif downloaded - last_reported >= 1 << 20:
+                        last_reported = downloaded
                         on_progress(f"Downloading… {downloaded//1024:,} KB")
+                if total is not None and downloaded != total:
+                    raise DownloadError(
+                        f"The download from {urlparse(url).netloc} ended early — got "
+                        f"{downloaded:,} of {total:,} bytes "
+                        f"({int(downloaded * 100 / max(1, total))}%).\n\n"
+                        "The connection was cut part-way through rather than refused outright, "
+                        "which is usually antivirus, a VPN, or a school/corporate proxy "
+                        "interrupting the transfer. Nothing was installed and nothing was "
+                        "changed — the existing files are untouched.\n\n"
+                        + _worth_trying(_TIP_RETRY, _TIP_NETWORK, _TIP_AV, _TIP_MANUAL))
         except Exception:
             try: os.remove(dest_path)
             except Exception: pass
             raise
         return dict(resp.headers)
+
+
+DOWNLOAD_ATTEMPTS = 3
+_RETRY_DELAY = 2.0
+
+
+def _download_with_retries(url, dest_path, on_progress):
+    """For a payload with no published hash, so Content-Length is required."""
+    last = None
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        if attempt > 1:
+            on_progress(f"Download failed — retrying (attempt {attempt} of {DOWNLOAD_ATTEMPTS})…")
+            time.sleep(_RETRY_DELAY)
+        try:
+            return _download_with_progress(url, dest_path, on_progress, require_length=True)
+        except DownloadError as e:
+            last = e
+    raise DownloadError(f"{last}\n\nThis download was attempted {DOWNLOAD_ATTEMPTS} times "
+                        "and failed every time.")
+
+
+_PAYLOAD_MAGIC = {
+    # (magic, size floor against a tiny error body, description)
+    "dll": (b"MZ", 4096, "a Windows DLL"),
+    "zip": (b"PK", 4096, "a .zip archive"),
+}
+
+
+def _verify_payload_type(path, url, kind):
+    """Raises DownloadError for a proxy's complete, correct-length block page,
+    which no length check catches. Not authentication."""
+    magic, floor, described = _PAYLOAD_MAGIC[kind]
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(len(magic))
+    except OSError as e:
+        raise DownloadError(f"Couldn't read back the downloaded file — {e}")
+    if head != magic or size < floor:
+        preview = head + (b"" if size <= len(magic) else b"...")
+        raise DownloadError(
+            f"The download from {urlparse(url).netloc} completed, but the result "
+            f"isn't {described} (starts with {preview!r}, {size:,} bytes). "
+            "Something between this machine and GitHub answered with a different "
+            "file — usually a proxy, captive portal, or security software serving "
+            "an error/login page instead of the real download. Nothing was "
+            "installed.\n\n" + _worth_trying(_TIP_NETWORK, _TIP_AV, _TIP_MANUAL))
 
 
 def _open_zip_with_retry(path, retries=8, delay=1.0):
@@ -691,206 +435,233 @@ def _open_zip_with_retry(path, retries=8, delay=1.0):
         "Install again, or temporarily disable real-time scanning and retry.")
 
 
-def _find_zip_entry(zf, wanted_filename):
-    """Finds a zip entry matching wanted_filename, tolerating a version
-    suffix baked into the actual filename — e.g. the real CircuitsVoiceChat
-    release ships "CircuitsVoiceChat-v1.0.4.dll" for what we track as
-    "CircuitsVoiceChat.dll". That suffix changes every release, so an exact
-    filename match would break on every version bump; matching by stem
-    prefix + same extension instead means a new release just works without
-    ever needing a code change here. Returns the zip entry's real name (for
-    reading), or None if nothing matches."""
-    for n in zf.namelist():
-        if os.path.basename(n).lower() == wanted_filename.lower():
-            return n
-    stem, ext = os.path.splitext(wanted_filename)
-    stem, ext = stem.lower(), ext.lower()
-    for n in zf.namelist():
-        b_stem, b_ext = os.path.splitext(os.path.basename(n))
-        if b_ext.lower() == ext and b_stem.lower().startswith(stem):
-            return n
-    return None
+def _verify_extracted(zf, dest_dir):
+    """Members missing or failing their CRC on disk: a silently blocked
+    extractall() over an update leaves the old files in place."""
+    bad = []
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        path = os.path.join(dest_dir, info.filename.replace("\\", "/"))
+        try:
+            crc = 0
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    crc = zlib.crc32(chunk, crc)
+        except OSError:
+            bad.append(info.filename)
+            continue
+        if crc != info.CRC:
+            bad.append(info.filename)
+    return bad
 
 
-def _melonloader_manual_zip_path(arch):
-    """Where a copy of MelonLoader shipped with this launcher release is
-    checked for, as an automatic fallback if the network download fails
-    or is taking too long. Some networks (school/corporate proxies that
-    need PAC/WPAD config Python doesn't evaluate, antivirus intercepting
-    the download for scanning, firewalls that only allowlist browser
-    traffic) block this app's own outbound request in ways no amount of
-    retry/timeout logic can fix from the inside — bundling a known-good
-    copy means the install still succeeds either way, with no user action
-    needed. The network attempt still goes first, since it's the only way
-    to get anything newer than whatever shipped with this build."""
-    return os.path.join(_app_dir(), "Patch", f"MelonLoader.{arch}.zip")
+def _blocked_write_message(what, examples):
+    return (
+        f"{what} was written without any error, but reading it back afterward "
+        f"shows it isn't what was just installed ({examples}).\n\n"
+        "This means something on this PC silently blocked the write instead of "
+        "refusing it — most commonly Windows' Controlled Folder Access, or "
+        "antivirus real-time protection.\n\n"
+        + _worth_trying("Add an exclusion for the game's install folder in Windows Security",
+                        "Temporarily turn off Controlled Folder Access, then retry",
+                        _TIP_ADMIN, "Use Manual Install to place the files yourself"))
 
 
 def _install_melonloader(game_dir, arch, on_progress):
-    """Tries downloading the latest official MelonLoader release first;
-    if that fails, or a bundled copy exists and the download hasn't
-    finished quickly, falls back to whatever shipped in Patch/ — so this
-    succeeds either way without ever needing the user to do anything.
-    Raises only if neither a working download nor a bundled copy exists."""
-    manual_zip  = _melonloader_manual_zip_path(arch)
-    have_bundled = os.path.isfile(manual_zip)
+    """The latest release, else the shipped copy when usable_payload allows.
+    Recorded only after the extracted files pass their CRC check."""
     url = MELONLOADER_ZIP_URLS.get(arch)
-    if not url and not have_bundled:
+    if not url:
         raise RuntimeError(f"Unsupported or unrecognized game architecture ({arch}).")
 
     tag = None
-    downloaded_ok = False
+    try: tag = _get_melonloader_latest_tag()
+    except Exception: pass
+
     tmp_zip = os.path.join(tempfile.gettempdir(), "tavern_melonloader_dl.zip")
-
-    if url:
-        try: tag = _get_melonloader_latest_tag()
-        except Exception: pass
+    try:
         try:
-            if have_bundled:
-                # A good fallback is right there — don't make the user
-                # wait long before using it.
-                _download_with_progress(url, tmp_zip, on_progress,
-                                         connect_timeout=8, max_total_seconds=15)
-            else:
-                _download_with_progress(url, tmp_zip, on_progress)
-            downloaded_ok = True
-        except Exception:
-            if not have_bundled:
+            _download_with_retries(url, tmp_zip, on_progress)
+            # Before the zip-open retries, so a substituted page fails as such.
+            _verify_payload_type(tmp_zip, url, "zip")
+            source_zip, from_bundle = tmp_zip, False
+        except DownloadError:
+            # Only the x64 archive is shipped.
+            source_zip = usable_payload(
+                "melonloader", _melonloader_local_state(game_dir)[1] is not None,
+                _load_mod_meta(game_dir).get("melonloader_tag")) if arch == "x64" else None
+            if not source_zip:
                 raise
-            on_progress("Couldn't reach GitHub — using the version bundled with this launcher…")
-
-    source_zip = tmp_zip if downloaded_ok else manual_zip
-    on_progress("Extracting MelonLoader…")
-    with _open_zip_with_retry(source_zip) as zf:
-        zf.extractall(game_dir)
-    if downloaded_ok:
+            from_bundle = True
+            tag = bundled_tag("melonloader")
+            on_progress(f"Couldn't reach GitHub — installing the {tag} copy shipped with this launcher…")
+        on_progress("Extracting MelonLoader…")
+        with _open_zip_with_retry(source_zip) as zf:
+            zf.extractall(game_dir)
+            on_progress("Verifying extracted files…")
+            bad = _verify_extracted(zf, game_dir)
+    finally:
+        # Never source_zip: on the fallback path it's the shipped copy.
         try: os.remove(tmp_zip)
         except Exception: pass
 
-    # Controlled Folder Access can silently no-op extractall(); the two
-    # files _melonloader_installed checks are a good-enough proxy.
+    if bad:
+        shown = ", ".join(bad[:3]) + (f", and {len(bad)-3} more" if len(bad) > 3 else "")
+        raise RuntimeError(_blocked_write_message(
+            "MelonLoader", f"{len(bad)} file(s) wrong or missing: {shown}"))
     if not _melonloader_installed(game_dir):
-        raise RuntimeError(
-            "MelonLoader was extracted without any error, but checking afterward shows "
-            "the expected files aren't actually there. This usually means something on "
-            "this PC silently blocked the write — most commonly Windows' Controlled "
-            "Folder Access, or antivirus real-time protection. Try adding an exclusion "
-            "for the game's install folder in Windows Security (or your antivirus), or "
-            "temporarily disabling Controlled Folder Access, then try again.")
+        raise RuntimeError(_blocked_write_message(
+            "MelonLoader", "the expected files aren't in the game folder"))
 
-    meta = _load_mod_meta(game_dir)
-    if downloaded_ok and tag:
-        meta["melonloader_tag"] = tag
-    elif not downloaded_ok:
-        # No real tag to record — a marker distinct enough that a later
-        # status check (once network access works again) can still tell
-        # this apart from "definitely current", prompting a real update.
-        meta["melonloader_tag"] = f"bundled:{_sha256_file(manual_zip)[:12]}"
-    _save_mod_meta(game_dir, meta)
+    changes, drop = {}, []
+    if tag:
+        changes["melonloader_tag"] = tag
+    else:
+        drop.append("melonloader_tag")
+    # A shipped copy is recorded under its real tag: for MelonLoader the tag is
+    # the update check, and a shipped copy of the current release is current.
+    _record_source(changes, drop, "melonloader", from_bundle)
+    # version.dll is the shim the game loads, so it's what damage shows in.
+    try:
+        changes["melonloader_version_sha256"] = _sha256_file(
+            os.path.join(game_dir, "version.dll"))
+    except OSError:
+        drop.append("melonloader_version_sha256")
+    _update_mod_meta(game_dir, changes, drop)
 
 
-def _tavernlib_manual_dll_path():
-    """Same idea as _melonloader_manual_zip_path — a copy of TavernLib.dll
-    shipped with this launcher release, used automatically as a fallback
-    if the network download fails or is taking too long."""
-    return os.path.join(_app_dir(), "Patch", "TavernLib.dll")
+def _install_dll_component(game_dir, component, url, dest, what, on_progress,
+                           install_broken, skip_if_current=False):
+    """Installs TavernLib or the patch, recorded under `component`_* keys.
+    A shipped copy (when usable_payload allows) gets a "bundled:<tag>"
+    fingerprint no real ETag equals, so the first check that reaches GitHub
+    reads 'outdated'. Staged beside dest, swapped in and read back before
+    anything is recorded. Returns whether dest was written."""
+    tmp_dest = dest + ".download"
+    try:
+        try:
+            headers = _download_with_retries(url, tmp_dest, on_progress)
+            _verify_payload_type(tmp_dest, url, "dll")
+            from_bundle = False
+            # As _fetch_remote_fingerprint reads it, or the two never agree.
+            fingerprint = (headers.get("ETag") or headers.get("Last-Modified")
+                           or headers.get("Content-Length") or "")
+        except DownloadError:
+            source = usable_payload(component, install_broken(),
+                                    _load_mod_meta(game_dir).get(f"{component}_tag"))
+            if not source:
+                raise
+            from_bundle = True
+            on_progress(f"Couldn't reach GitHub — installing the {bundled_tag(component)} "
+                        f"copy of {what} shipped with this launcher…")
+            shutil.copyfile(source, tmp_dest)
+            fingerprint = f"bundled:{bundled_tag(component)}"
+
+        new_hash = _sha256_file(tmp_dest)
+        current = skip_if_current and os.path.isfile(dest) and _sha256_file(dest) == new_hash
+        if not current:
+            os.replace(tmp_dest, dest)
+            if not os.path.isfile(dest) or _sha256_file(dest) != new_hash:
+                raise RuntimeError(_blocked_write_message(
+                    what, "the installed file doesn't match what was downloaded"))
+    finally:
+        try:
+            if os.path.isfile(tmp_dest):
+                os.remove(tmp_dest)
+        except Exception:
+            pass
+
+    if from_bundle:
+        tag = bundled_tag(component)
+    else:
+        tag = None
+        try: tag = _get_latest_release_tag(url)
+        except Exception: pass
+    changes, drop = {f"{component}_sha256": new_hash}, []
+    for key, value in ((f"{component}_fingerprint", fingerprint), (f"{component}_tag", tag)):
+        if value:
+            changes[key] = value
+        else:
+            drop.append(key)
+    _record_source(changes, drop, component, from_bundle)
+    _update_mod_meta(game_dir, changes, drop)
+    return not current
 
 
 def _install_tavernlib(game_dir, on_progress):
-    """Tries downloading the latest TavernLib.dll first; if that fails, or
-    a bundled copy exists and the download hasn't finished quickly, falls
-    back to whatever shipped in Patch/ — so this succeeds either way
-    without ever needing the user to do anything. Always swaps the result
-    in atomically, so a failed/interrupted attempt can never leave a
-    corrupt half-downloaded file in place."""
     plugins_dir = os.path.join(game_dir, "Plugins")
     os.makedirs(plugins_dir, exist_ok=True)
-    dest = os.path.join(plugins_dir, TAVERNLIB_FILENAME)
-    tmp_dest = dest + ".download"
+    _install_dll_component(
+        game_dir, "tavernlib", TAVERNLIB_DOWNLOAD_URL,
+        os.path.join(plugins_dir, TAVERNLIB_FILENAME), TAVERNLIB_FILENAME, on_progress,
+        lambda: _tavernlib_local_state(game_dir)[1] is not None)
 
-    manual_dll   = _tavernlib_manual_dll_path()
-    have_bundled = os.path.isfile(manual_dll)
-    fingerprint  = ""
+
+def _local_state(installed, path, meta, sha_key, record_keys):
+    """The network-free half of a Setup component's status: 'missing',
+    'damaged' (path no longer hashes to meta[sha_key]), 'unrecorded' (one of
+    record_keys absent, e.g. installed by hand), or None for an intact install
+    with a complete record. No recorded hash is no evidence, not damage."""
+    if not installed:
+        return "missing"
+    recorded = meta.get(sha_key)
+    if recorded:
+        try:
+            if _sha256_file(path) != recorded:
+                return "damaged"
+        except OSError:
+            return "damaged"
+    if not all(meta.get(k) for k in record_keys):
+        return "unrecorded"
+    return None
+
+
+def _remote_state(latest, recorded):
     try:
-        if have_bundled:
-            headers = _download_with_progress(TAVERNLIB_DOWNLOAD_URL, tmp_dest, on_progress,
-                                                connect_timeout=8, max_total_seconds=15)
-        else:
-            headers = _download_with_progress(TAVERNLIB_DOWNLOAD_URL, tmp_dest, on_progress)
-        fingerprint = headers.get("ETag") or headers.get("Last-Modified") or ""
+        published = latest()
     except Exception:
-        if not have_bundled:
-            raise
-        on_progress("Couldn't reach GitHub — using the version bundled with this launcher…")
-        shutil.copy2(manual_dll, tmp_dest)
-        fingerprint = f"bundled:{_sha256_file(manual_dll)[:12]}"
+        return "unknown"
+    if not published:
+        return "unknown"
+    return "current" if published == recorded else "outdated"
 
-    # Captured before the replace, since tmp_dest won't exist anymore
-    # afterward — os.replace renames it, it doesn't leave a copy behind.
-    expected_hash = _sha256_file(tmp_dest)
-    os.replace(tmp_dest, dest)  # atomic on Windows — always a full swap, never a partial one
-    if not os.path.isfile(dest) or _sha256_file(dest) != expected_hash:
-        # A silently-blocked write (Controlled Folder Access is a
-        # documented example) can leave os.replace appearing to succeed
-        # with the old file — or nothing at all — actually still there.
-        # Reading the result back and comparing is the only reliable way
-        # to tell a real success apart from that.
-        raise RuntimeError(
-            "TavernLib.dll was written without any error, but checking it afterward "
-            "shows it doesn't match what was just downloaded. This usually means "
-            "something on this PC silently blocked the write — most commonly Windows' "
-            "Controlled Folder Access, or antivirus real-time protection. Try adding an "
-            "exclusion for the game's install folder in Windows Security (or your "
-            "antivirus), or temporarily disabling Controlled Folder Access, then try again.")
-    if fingerprint:
-        meta = _load_mod_meta(game_dir)
-        meta["tavernlib_fingerprint"] = fingerprint
-        _save_mod_meta(game_dir, meta)
+
+def _melonloader_local_state(game_dir):
+    meta = _load_mod_meta(game_dir)
+    return meta, _local_state(
+        _melonloader_installed(game_dir), os.path.join(game_dir, "version.dll"), meta,
+        "melonloader_version_sha256", ("melonloader_tag", "melonloader_version_sha256"))
+
+
+def _tavernlib_local_state(game_dir):
+    meta = _load_mod_meta(game_dir)
+    return meta, _local_state(
+        _tavernlib_installed(game_dir), os.path.join(game_dir, "Plugins", TAVERNLIB_FILENAME),
+        meta, "tavernlib_sha256",
+        ("tavernlib_sha256", "tavernlib_fingerprint", "tavernlib_tag"))
 
 
 def _melonloader_status(game_dir):
-    """Returns 'missing', 'outdated', 'unknown' (installed, but we have no
-    baseline to compare — e.g. it was installed by hand before this feature
-    existed, or the update check failed), or 'current'."""
-    if not _melonloader_installed(game_dir):
-        return "missing"
-    installed_tag = _load_mod_meta(game_dir).get("melonloader_tag")
-    if not installed_tag:
-        return "unknown"
-    try:
-        latest = _get_melonloader_latest_tag()
-    except Exception:
-        return "unknown"
-    if not latest:
-        return "unknown"
-    return "current" if latest == installed_tag else "outdated"
+    meta, state = _melonloader_local_state(game_dir)
+    return state or _remote_state(_get_melonloader_latest_tag, meta["melonloader_tag"])
 
 
 def _tavernlib_status(game_dir):
-    if not _tavernlib_installed(game_dir):
-        return "missing"
-    installed_fp = _load_mod_meta(game_dir).get("tavernlib_fingerprint")
-    if not installed_fp:
-        return "unknown"
-    try:
-        latest_fp = _fetch_remote_fingerprint(TAVERNLIB_DOWNLOAD_URL)
-    except Exception:
-        return "unknown"
-    if not latest_fp:
-        return "unknown"
-    return "current" if latest_fp == installed_fp else "outdated"
+    meta, state = _tavernlib_local_state(game_dir)
+    return state or _remote_state(
+        lambda: _fetch_remote_fingerprint(TAVERNLIB_DOWNLOAD_URL), meta["tavernlib_fingerprint"])
+
+
+NEEDS_ATTENTION = ("missing", "outdated", "damaged")
+
+
+# Never 'unknown': reinstalling over an unreachable GitHub only fails.
+AUTO_SETUP_STATES = NEEDS_ATTENTION + ("unrecorded",)
 
 
 def _mods_need_attention(game_dir):
-    """True if either required mod is missing/outdated, or an optional mod
-    (TavernVoice, TavernEssentials) is outdated — the trigger for flashing the main
-    window's Mods button. Deliberately not "missing" for the optional mod:
-    not having opted into it is a normal, expected state, not something
-    that needs attention. Network failures during the update checks never
-    trigger a false alarm on their own — only a real missing install (a
-    purely local, always-reliable check) does that unconditionally."""
-    return (_melonloader_status(game_dir) in ("missing", "outdated") or
-            _tavernlib_status(game_dir)   in ("missing", "outdated") or
-            _tavernvoice_status(game_dir) in ("outdated", "replace") or
-            _tavernessentials_status(game_dir) == "outdated")
+    """MelonLoader's and TavernLib's half of the Setup alert."""
+    return (_melonloader_status(game_dir) in NEEDS_ATTENTION or
+            _tavernlib_status(game_dir)   in NEEDS_ATTENTION)
 

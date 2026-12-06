@@ -40,6 +40,24 @@ def authenticate(host, username, token, password=None, timeout=8):
     return None, resp.get("message", "Authentication failed."), False
 
 
+def send_mods(host, username, token, mods, timeout=8):
+    """Tells the server the mods this game loads, {id: version}, once they're
+    installed, for TavernLib's join check. The join token can't carry them: the
+    game's join message is too small. Returns None, or what went wrong."""
+    payload = {"set_mods": True, "username": username, "token": token, "mods": mods}
+    try:
+        s = socket.socket()
+        s.settimeout(timeout)
+        s.connect((host, AUTH_PORT))
+        s.sendall(json.dumps(payload).encode())
+        raw = s.recv(4096)
+        s.close()
+        resp = json.loads(raw.decode())
+    except Exception as e:
+        return str(e)
+    return None if resp.get("status") == "ok" else resp.get("message", "The server refused the mod list.")
+
+
 def register_whitelist_application(host, username, timeout=8):
     """Sends a register_whitelist_application request to TavernLib's own
     AuthManager (port 1762) -- this works against ANY server running
@@ -95,6 +113,67 @@ def ping_server(host, timeout=5):
     return json.loads(raw.decode()), ms
 
 
+_MAX_FRAMED_BYTES = 8 * 1024 * 1024
+
+
+def _recv_framed(s, timeout):
+    """One message of a 4-byte big-endian length, then the body."""
+    s.settimeout(timeout)
+    header = b""
+    while len(header) < 4:
+        chunk = s.recv(4 - len(header))
+        if not chunk:
+            raise ConnectionError("Connection closed while reading length header.")
+        header += chunk
+    length = int.from_bytes(header, "big")
+    if length > _MAX_FRAMED_BYTES:
+        raise ConnectionError(
+            f"Server declared a {length}-byte response, over the "
+            f"{_MAX_FRAMED_BYTES}-byte limit; refusing to read it.")
+    body = bytearray()
+    while len(body) < length:
+        chunk = s.recv(min(65536, length - len(body)))
+        if not chunk:
+            raise ConnectionError("Connection closed while reading message body.")
+        body += chunk
+    return bytes(body)
+
+
+def _server_mod_entry(entry):
+    """Raises unless the entry has the v2 shape: guessing a v1 server's
+    targets would skip mods it requires. target_sha256 is advisory."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+        raise Exception("The server's mod list has an entry without an id.")
+    targets = entry.get("targets")
+    if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+        raise Exception(
+            f"The server's mod list doesn't say which builds {entry['id']} has; "
+            f"the server runs an older mod manager than this launcher reads.")
+    shas = entry.get("target_sha256")
+    if not (isinstance(shas, dict) and all(isinstance(v, str) for v in shas.values())):
+        entry = dict(entry, target_sha256={})
+    return entry
+
+
+def fetch_server_mods(host, timeout=10):
+    """(mods, untracked) from a server's mods_list reply, as
+    handshake_snapshot and TavernLib's ModHandshake build it."""
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        s.connect((host, AUTH_PORT))
+        s.sendall(json.dumps({"mods_list": True}).encode())
+        body = _recv_framed(s, timeout)
+    finally:
+        try: s.close()
+        except OSError: pass
+    resp = json.loads(body.decode())
+    if resp.get("status") != "ok":
+        raise Exception(resp.get("message", "Server rejected the mods list request."))
+    untracked = [u for u in (resp.get("untracked") or []) if u.get("name")]
+    return [_server_mod_entry(m) for m in resp.get("mods", [])], untracked
+
+
 def _b64url(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
@@ -118,6 +197,27 @@ def _resolve_ip_for_game(host):
         return socket.gethostbyname(host)
     except socket.gaierror:
         return host
+
+
+def split_host_port(text):
+    """(host, port) from what's in a server field: "1.2.3.4:1757" and
+    "[::1]:1757" carry a game port (an int), a plain host or a bare IPv6
+    address doesn't (None). The auth port is always AUTH_PORT, so a host
+    that kept its ":port" would be looked up as one name, and fail."""
+    text = (text or "").strip()
+    if text.startswith("["):
+        host, sep, rest = text[1:].partition("]")
+        if not sep:
+            return text, None
+        port = rest[1:] if rest.startswith(":") else ""
+    elif text.count(":") == 1:
+        host, _, port = text.partition(":")
+    else:
+        return text, None
+    port = port.strip()
+    if port.isdigit() and 1 <= int(port) <= 65535:
+        return host.strip(), int(port)
+    return host.strip(), None
 
 
 def _valid_port(value, default=1757):

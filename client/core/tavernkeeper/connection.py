@@ -9,6 +9,7 @@ from tavern_shared.theme import (
     BG, SURF, BORDER, AMBER, PARCH, MUTED, RED, GREEN, _btn, _field, _section_label,
 )
 from tavern_shared.ws_console_client import WsConsoleClient
+from client.core.auth import split_host_port
 from client.core.tavernkeeper.api import Result
 from client.core.tavernkeeper.widgets import error_text, say
 
@@ -62,7 +63,8 @@ class ConnectionMixin:
         self.geometry(f"420x{self.winfo_reqheight()}")
 
     def _attempt_connect(self):
-        host = self.v_host.get().strip() or "127.0.0.1"
+        # The console has its own port: a game port typed with the host is dropped.
+        host = split_host_port(self.v_host.get())[0] or "127.0.0.1"
         token = self.v_token.get().strip()
         if not token:
             self._connect_status.set("Enter the console token.")
@@ -109,7 +111,8 @@ class ConnectionMixin:
     def _reconnect(self):
         """Reconnect in place with the same host and token, so the tabs keep
         their state."""
-        host = self.v_host.get().strip() or "127.0.0.1"
+        # The console has its own port: a game port typed with the host is dropped.
+        host = split_host_port(self.v_host.get())[0] or "127.0.0.1"
         token = self.v_token.get().strip()
         self._reconnect_btn.config(state="disabled", text="Reconnecting...")
         self._ws_client = WsConsoleClient()

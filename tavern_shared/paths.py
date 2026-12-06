@@ -30,6 +30,42 @@ def _tavern_data_dir():
     except Exception: pass
     return path
 
+def _last_rejection_path():
+    """Twin of TavernLib's TavernDirectories.LastRejection."""
+    return os.path.join(_tavern_data_dir(), "last_rejection.json")
+
+
+def quick_join_on():
+    """Quick join: install a refusing server's mods and rejoin without asking.
+    On while TavernDirectories.QuickJoin exists; TavernLib switches it too."""
+    return os.path.exists(os.path.join(_tavern_data_dir(), "quick_join"))
+
+
+def set_quick_join(on):
+    path = os.path.join(_tavern_data_dir(), "quick_join")
+    if on:
+        open(path, "a").close()
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+def _delete_last_rejection_file():
+    """Before every launch, so a file present afterwards is that attempt's."""
+    try: os.remove(_last_rejection_path())
+    except OSError: pass
+
+
+def _record_launcher_path():
+    """TavernDirectories.LauncherPath: TavernLib starts the launcher from it."""
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        with open(os.path.join(_tavern_data_dir(), "launcher_path.txt"), "w", encoding="utf-8") as f:
+            f.write(sys.executable)
+    except OSError:
+        pass
+
+
 def _sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:

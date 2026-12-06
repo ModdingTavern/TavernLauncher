@@ -24,13 +24,11 @@ If you installed the game in another directory, point it to the .exe in that fol
 
 ## Patching the game
 
-Click "Patch". <br>
+Click "Setup", then "Automatic Setup". <br>
+This installs Patch, MelonLoader and TavernLib, in that order.
 
-Second, click "Mods". <br>
-Click "Install" on each of the following in order: <br>
-- MelonLoader <br>
-- TavernLib <br>
-- TavernVoice
+Optional mods: open "Mod Manager", click "Get Mods" and install them from there.
+Joining a server matches your mods to the server's first. See [Mods](page:mods).
 
 ## Essentials
 

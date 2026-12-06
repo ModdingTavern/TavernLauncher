@@ -28,9 +28,9 @@ try:
 except ImportError:
     pass
 from tavern_shared.log_tailer import GameLogTailer
-from tavern_shared.mod_install import _melonloader_installed, _mods_need_attention
-from tavern_shared.patch import _patch_source_path, _patch_is_applied, apply_patch
-from tavern_shared.mods_window import ModsWindow
+from tavern_shared.game_guard import game_is_running
+from tavern_shared import mods
+from tavern_shared.launcher_common import LauncherCommon
 from tavern_shared.log_archive import archive_log_now, should_auto_archive
 from tavern_shared.ws_console_client import WsConsoleClient
 from tavern_shared.app_ready import run_app_ready
@@ -44,6 +44,7 @@ from server.core.server_backup import backup_due, create_backup, prune_backups
 from tavern_shared.flashing import start_flashing_button
 from server.core.auth_service import (
     start_auth_service, AUTH_PORT, build_console_token, build_server_tokens,
+    invalidate_mods_snapshot,
 )
 from server.core.console_window import ConsoleWindow
 from server.core.server_process import remember, forget, left_running, console_port_free
@@ -57,7 +58,9 @@ try:
 except ImportError:
     _updater = None
 
-class ServerLauncher(tk.Tk):
+class ServerLauncher(LauncherCommon, tk.Tk):
+    MOD_TARGET = "server"
+
     def __init__(self):
         super().__init__()
         _start_hidden(self)
@@ -82,17 +85,11 @@ class ServerLauncher(tk.Tk):
         self._auth_on  = False
         self._tailer   = None
         self._mgr_win  = None
-        self._mods_win = None
         self._sett_win = None
         self._console_win = None
         self._tickets_win = None
-        self._mods_animating  = False
-        self._mods_anim_job   = None
-        self._mods_anim_phase = 0
-        self._patch_animating  = False
-        self._patch_anim_job   = None
-        self._patch_anim_phase = 0
-        self._exe_check_job   = None
+        self._served_game_dir = None   # read by the auth service's threads
+        self._starting = False
         self._build_ui()
         self._load()
         self._start_log_tailer()
@@ -138,12 +135,7 @@ class ServerLauncher(tk.Tk):
              padx=10, pady=6).pack(side="right")
         btn_row_mods = tk.Frame(body, bg=BG)
         btn_row_mods.pack(fill="x", padx=20, pady=(4,0))
-        self._patch_btn = _btn(btn_row_mods, "🩹 Patch", self._on_patch_click,
-             font=("Segoe UI",9), pady=5, padx=10)
-        self._patch_btn.pack(side="left")
-        self._mods_btn = _btn(btn_row_mods, "🧪 Mods", self._open_mods,
-             font=("Segoe UI",9), pady=5, padx=10)
-        self._mods_btn.pack(side="left", padx=(6,0))
+        self._build_mod_buttons(btn_row_mods)
         _section_label(body, "GAME PORT")
         pf2 = _field(body)
         self.v_port = tk.StringVar(value="1757")
@@ -387,6 +379,7 @@ class ServerLauncher(tk.Tk):
         # Update check runs a couple seconds after startup, off the UI
         # thread, so it never delays the window actually appearing.
         self.after(2000, self._check_for_launcher_update)
+        self.after(1200, lambda: self._report_partial_update(_updater))
 
     def _check_for_launcher_update(self):
         if _updater is None:
@@ -412,7 +405,7 @@ class ServerLauncher(tk.Tk):
                 # on success — if we get here at all, something went wrong
                 # after the point of no return.
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Update failed",
+                self.after(0, lambda e=e: messagebox.showerror("Update failed",
                     f"Couldn't apply the update:\n{e}\n\n"
                     "The current version is unaffected — nothing was replaced.", parent=self))
         threading.Thread(target=worker, daemon=True).start()
@@ -495,15 +488,55 @@ class ServerLauncher(tk.Tk):
             self._console_win.lift(); return
         self._console_win = ConsoleWindow(self)
 
-    def _open_mods(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Game not found",
-                "Please set the path to 'A Township Tale.exe' above first.", parent=self)
+    def _mod_manager_kwargs(self):
+        return {"server_scene": self._server_scene,
+                "is_game_running": lambda: game_is_running(self._proc)}
+
+    def _server_scene(self):
+        """Tutorial wins over quest, as in the launch arguments and TavernLib."""
+        if self.v_tutorial_scene.get():
+            return "tutorial"
+        return "quest" if self.v_quest_scene.get() else "normal"
+
+    def _warn_mods_outside_scene(self, game_dir):
+        """A warning, not a block: the operator may know better than a manifest."""
+        scene = self._server_scene()
+        try:
+            installed = mods.list_installed_mods(game_dir)
+        except Exception:
             return
-        if self._mods_win and self._mods_win.winfo_exists():
-            self._mods_win.lift(); return
-        self._mods_win = ModsWindow(self, exe, on_status_change=self._refresh_mods_alert)
+        for rec in installed:
+            if not rec.get("enabled") or not mods.has_target(rec, "server"):
+                continue
+            try:
+                scenes = mods.mod_scenes(rec)
+            except mods.ModManagerError:
+                continue
+            if not mods.runs_in_scene(scenes, scene):
+                self._print(f"{rec.get('name', rec['id'])} says it works in the "
+                            f"{', '.join(scenes)} scene{'s' if len(scenes) > 1 else ''}, "
+                            f"not the {scene} scene this server is starting in.", "warn")
+
+    def _mods_written(self):
+        """The handshake reads Mods/ live, but a running session loaded its
+        mods at startup, and nothing here can restart it safely."""
+        invalidate_mods_snapshot()
+        if game_is_running(self._proc):
+            self._print("Mods changed while the server is running. Restart it soon: "
+                        "joining players are matched against the new set already.",
+                        "warn")
+
+    def _refresh_mod_metadata(self, game_dir):
+        """On a thread at start, as TavernLib's reconcile does on a headless one."""
+        try:
+            changed = mods.refresh_metadata(game_dir, mods.list_repos(load_cfg()), "server")
+        except Exception as e:
+            self._print(f"Couldn't check installed mods against their sources: {e}", "warn")
+            return
+        if changed:
+            invalidate_mods_snapshot()
+            self._print(f"Updated {', '.join(changed)}: its source changed whether "
+                        f"players need it or the scenes it supports.", "dim")
 
     def _open_addons(self):
         from server.core import addon_loader
@@ -513,134 +546,6 @@ class ServerLauncher(tk.Tk):
     def _current_game_dir(self):
         exe = self.v_exe.get().strip()
         return os.path.dirname(exe) if exe and os.path.isfile(exe) else None
-
-    # ── Patch / Mods buttons (same mechanism as the client launcher) ────────
-
-    def _on_exe_changed(self, *_):
-        if self._exe_check_job:
-            try: self.after_cancel(self._exe_check_job)
-            except Exception: pass
-        self._exe_check_job = self.after(800, self._refresh_tool_states)
-
-    def _refresh_tool_states(self):
-        """Enables/disables the Patch and Mods buttons based on whether a
-        valid game exe is selected, then separately refreshes each button's
-        own flashing-alert condition. State is only ever touched here, and
-        the animation loops below only ever touch bg/fg — kept deliberately
-        separate so neither path can clobber the other."""
-        exe = self.v_exe.get().strip()
-        valid = bool(exe and os.path.isfile(exe))
-        state = "normal" if valid else "disabled"
-        try: self._patch_btn.config(state=state)
-        except Exception: pass
-        try: self._mods_btn.config(state=state)
-        except Exception: pass
-        self._refresh_mods_alert()
-        self._refresh_patch_alert(exe)
-
-    def _refresh_mods_alert(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            self._set_mods_alert(False)
-            return
-        game_dir = os.path.dirname(exe)
-        def worker():
-            try:
-                need = _mods_need_attention(game_dir)
-            except Exception:
-                need = False
-            self.after(0, lambda: self._set_mods_alert(need))
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _set_mods_alert(self, needed):
-        if needed: self._start_mods_animation()
-        else:      self._stop_mods_animation()
-
-    def _start_mods_animation(self):
-        if self._mods_animating: return
-        self._mods_animating = True
-        self._mods_anim_phase = 0
-        self._animate_mods_btn()
-
-    def _animate_mods_btn(self):
-        if not self._mods_animating: return
-        bg, fg = (SURF2, AMBER) if self._mods_anim_phase % 2 == 0 else ("#5a3d0e", "#ffd080")
-        try: self._mods_btn.config(bg=bg, fg=fg)
-        except Exception: return
-        self._mods_anim_phase += 1
-        self._mods_anim_job = self.after(450, self._animate_mods_btn)
-
-    def _stop_mods_animation(self):
-        self._mods_animating = False
-        if self._mods_anim_job:
-            try: self.after_cancel(self._mods_anim_job)
-            except Exception: pass
-            self._mods_anim_job = None
-        try: self._mods_btn.config(bg=SURF2, fg=PARCH)
-        except Exception: pass
-
-    def _refresh_patch_alert(self, exe):
-        """Flash the Patch button only while the patch DLL is actually
-        present AND not already applied — a real on-disk check, so it
-        correctly reflects reality even if the client launcher already did
-        this for the same game (both point at the same target files)."""
-        if not exe or not os.path.isfile(exe):
-            self._stop_patch_animation()
-            return
-        def worker():
-            try:
-                need = os.path.isfile(_patch_source_path()) and not _patch_is_applied(exe)
-            except Exception:
-                need = False
-            self.after(0, lambda: self._start_patch_animation() if need else self._stop_patch_animation())
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _start_patch_animation(self):
-        if self._patch_animating: return
-        self._patch_animating = True
-        self._patch_anim_phase = 0
-        self._animate_patch_btn()
-
-    def _animate_patch_btn(self):
-        if not self._patch_animating: return
-        bg, fg = ("#1a3d2a", "#80d8aa") if self._patch_anim_phase % 2 == 0 else ("#0d2419", "#50aa7a")
-        try: self._patch_btn.config(bg=bg, fg=fg)
-        except Exception: return
-        self._patch_anim_phase += 1
-        self._patch_anim_job = self.after(450, self._animate_patch_btn)
-
-    def _stop_patch_animation(self):
-        self._patch_animating = False
-        if self._patch_anim_job:
-            try: self.after_cancel(self._patch_anim_job)
-            except Exception: pass
-            self._patch_anim_job = None
-        try: self._patch_btn.config(bg=SURF2, fg=PARCH)
-        except Exception: pass
-
-    def _on_patch_click(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Game not found",
-                "Please set the path to 'A Township Tale.exe' above first.", parent=self)
-            return
-
-        def worker():
-            try:
-                result = apply_patch(exe)
-                messages = {
-                    "downloaded": "Downloaded the latest Tavern patch from GitHub and applied it.",
-                    "bundled": "Couldn't reach GitHub, so the version bundled with this "
-                               "launcher was applied instead.",
-                    "current": "Already up to date — no changes were needed.",
-                }
-                msg = messages.get(result, "Root.Township.dll has been replaced with the Tavern patch.")
-                self.after(0, lambda: (
-                    messagebox.showinfo("Patch applied", msg, parent=self),
-                    self._refresh_patch_alert(exe)))
-            except RuntimeError as e:
-                self.after(0, lambda err=str(e): messagebox.showerror("Patch failed", err, parent=self))
-        threading.Thread(target=worker, daemon=True).start()
 
     def _open_saves(self):
         try: os.makedirs(PLAYERS_SAVE, exist_ok=True); os.startfile(PLAYERS_SAVE)
@@ -748,6 +653,12 @@ class ServerLauncher(tk.Tk):
             messagebox.showerror("Not found",
                 "Could not find the game.\nPlease browse first.", parent=self)
             return
+        # Greyed now, not by _set_running: the archive below takes a moment,
+        # and a second click meanwhile would launch a second server.
+        if self._starting:
+            return
+        self._starting = True
+        self._btn_start.config(state="disabled")
         # Archive the previous log before starting -- also covers auto-reboot,
         # since that calls _start() too.
         self._archive_log_with_tailer_paused(
@@ -758,7 +669,12 @@ class ServerLauncher(tk.Tk):
             self._print(f"Log archived to {result}", "ok")
         elif not locked and result != "No active log file found to archive.":
             self._print(f"Couldn't archive previous log: {result}", "err")
-        self._start_after_archive(exe)
+        try:
+            self._start_after_archive(exe)
+        finally:
+            self._starting = False
+            if not game_is_running(self._proc):    # a failed launch
+                self._btn_start.config(state="normal")
 
     def _start_after_archive(self, exe):
         try: port = int(self.v_port.get())
@@ -774,21 +690,26 @@ class ServerLauncher(tk.Tk):
                 with open(CONSOLE_TOKEN_FILE,"w") as f:
                     f.write(console_token)
             except: pass
+        self._served_game_dir = os.path.dirname(exe)
         if not self._auth_on:
-            start_auth_service(self._print)
+            start_auth_service(self._print, lambda: self._served_game_dir)
             self._auth_on = True
         args = [exe, "/force_offline",
                 "/access_token", access, "/refresh_token", refresh,
                 "/identity_token", identity]
         if not self.v_show_game.get():
             args += ["-batchmode", "-nographics"]
-        args += ["/fly", "/launcherauth", "/start_server", "-1", "false", str(port)]
+        # /tavernlauncher tells mods such as Canary which launcher version started the server
+        args += ["/fly", "/launcherauth", f"/tavernlauncher={APP_VERSION}", "/start_server", "-1", "false", str(port)]
         if self.v_debug_helper.get():
             args.append("/debug_helper")
         if self.v_tutorial_scene.get():
             args.append("/tutorialScene")
         elif self.v_quest_scene.get():
             args.append("/questScene")
+        self._warn_mods_outside_scene(os.path.dirname(exe))
+        threading.Thread(target=self._refresh_mod_metadata, args=(os.path.dirname(exe),),
+                         daemon=True).start()
         self._print(f"Opening server on port {port}…", "warn")
         try:
             # Whether MelonLoader's console shows up is controlled by the
