@@ -50,9 +50,15 @@ if errorlevel 1 (
 )
 echo %VERSION%>dependencies\version
 
+:: The Setup window's offline copies, re-cut so they don't drift behind the
+:: releases. Not fatal: an offline build ships whatever Patch/ holds.
+echo.
+echo  Refreshing bundled Setup payloads in Patch\...
+python dependencies\refresh_bundled_payloads.py
+
 echo.
 echo  Installing PyInstaller, Pillow and the console client...
-pip install pyinstaller pillow markdown tkinterweb websocket-client -q
+pip install pyinstaller pillow markdown tkinterweb websocket-client truststore -q
 if errorlevel 1 (
     echo  [ERROR] Failed to install the build packages.
     pause

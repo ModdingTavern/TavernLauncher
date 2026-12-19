@@ -1,7 +1,7 @@
 """Optional client add-on hooks, registered before ClientLauncher is created.
 
-Buttons are placed by key, never by their text. Built-in keys: patch and
-mods (row "mods"); saved, community, tickets, remote_console and
+Buttons are placed by key, never by their text. Built-in keys: setup and
+mod_manager (row "mods"); saved, community, tickets, remote_console and
 tavernkeeper (row "servers"); check, join and menu (the main row). An
 addon's own key works as an after= target for the next addon.
 launcher.button(key) returns any of these buttons once the window exists.
@@ -16,7 +16,7 @@ _before_launch = {}
 def register_launcher_action(key, label, callback, after=None, row="servers"):
     """callback(launcher). A small button, at the end of its row unless
     after= names a button in that row. row is "servers" (under Destination)
-    or "mods" (beside Patch and Mods)."""
+    or "mods" (beside Setup and Mod Manager)."""
     _actions[key] = (label, callback, row, after)
 
 

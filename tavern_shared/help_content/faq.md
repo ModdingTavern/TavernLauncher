@@ -23,10 +23,11 @@ Most often this means one of two things:
 - Your game version is the wrong one. Make sure you have the version as marked in the start of this guide, or get a fresh build from the community.
 - Your patching process has failed
 
-Sometimes Windows reports "Success" when you click the Patch button - even though it didn't actually succeed.
+Sometimes Windows reports "Success" when you run Setup - even though it didn't actually succeed.
 This is because some machines don't trust the copy/paste operations we're doing automatically.
 
-If your machine did this, it's a good idea to manually do the below:
+If a step in the Setup window fails, it offers an "Install ... manually…" button with step-by-step instructions for that step.
+If your machine reported success but you still end up in the main menu, it's a good idea to manually do the below:
 
 - Open the "Patch" folder that came with the .zip you downloaded
 - Grab the `themoddingtavern.dll` file inside (or grab the most recent version from <https://github.com/ModdingTavern/TavernDefaults/releases>)
@@ -39,13 +40,11 @@ If your machine did this, it's a good idea to manually do the below:
 - Grab the `MelonLoader.x64.zip` archive from the "Patch" folder you downloaded (or get the latest official version at <https://github.com/LavaGang/MelonLoader/releases>)
 - Place this .zip file in this directory: `C:\Games\Alta\A Township Tale` and extract it
 - You should now have a "MelonLoader" folder inside the same folder as your "A Township Tale.exe" executable
-- Grab the `Concentus.dll` file from the "Patch" folder and place it here: `C:\Games\Alta\A Township Tale\UserLibs`
-- Grab the `TavernVoice.dll` file from the "Patch" folder and place it here: `C:\Games\Alta\A Township Tale\Mods`
-- If `Mods` has any `CircuitsVoiceChat` DLL in it, delete it. TavernVoice replaces it and the two can't run together.
 
-Congratulations, you've now manually done what the "Patch" and "Mods" button tried to do for you!
+Congratulations, you've now manually done what the Setup window tried to do for you!
+Optional mods aren't part of this. Install them from the "Mod Manager" once Setup is done (see [Mods](page:mods)).
 
-## Installing MelonLoader/TavernLib/TavernVoice takes x time, is this normal?
+## Installing MelonLoader/TavernLib takes x time, is this normal?
 
 If this takes longer than a minute something has probably gone wrong.
 Some Windows installations decide to be tough on trying to fetch files from the internet.
