@@ -1,6 +1,6 @@
 # Mods
 
-Open the "Mod Manager" (next to "Setup") to see every mod in your game folder, including ones copied in by hand (marked "Untracked"). Select a mod to disable, enable or uninstall it, or right-click it to change its version. Disabling keeps the files.
+Open the "Mod Manager" (next to "Setup"; the client has both in "Setup & Tools") to see every mod in your game folder, including ones copied in by hand (marked "Untracked"). Select a mod to disable, enable or uninstall it, or right-click it to change its version. Disabling keeps the files.
 
 Click "Get Mods" to browse and install mods. If a mod needs other mods, Get Mods lists them and asks whether to install them too. A mod installed without them reads "Needs mods" until you add them with "Install deps" (or Install Dependencies in the Mod Manager). When an update is out, the Mod Manager button shows a count, and "Update" appears on the mod in Get Mods. A mod marked "Damaged" no longer matches its files; reinstall it.
 

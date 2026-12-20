@@ -2,8 +2,16 @@
 
 ## TavernLauncher (Client)
 
+The launcher has four pages: Play, Setup & Tools, Activity (the game log) and Help.
+
+### Play page
+
+"Join server" at the bottom starts the game, shows how far a join has come, and says what went wrong if it stops.
+Once you have joined a server, "Continue playing" joins it again with one click. Servers you pin in the community or saved list are listed there too.
+
 ### Game Path
 
+Found in Setup & Tools. <br>
 Should always point to "A Township Tale.exe" inside your game directory. <br>
 Commonly found in: `C:\Games\Alta\A Township Tale\`
 
@@ -21,18 +29,22 @@ See the 'Players - Players' section of the technical documentation of the server
 
 ### Game Settings
 
-This button will show you all the in-game options and their accepted values to change your gameplay settings. These are the same options
+Found in Setup & Tools. This will show you all the in-game options and their accepted values to change your gameplay settings. These are the same options
 previously controlled via the main menu inside of Township Tale, made external for easier management.
 
-### Destination
+### Launcher colors
 
-This field tracks the IP of the server you are trying to join (public/private), and the port you'll be joining on (should always be 1757 for most cases)
+Found in Setup & Tools. Pick one of the presets, or your own accent, background and panel colors.
 
-### Saved button
+### Server address and Port
 
-This button shows you the servers you've favorited and joined recently.
+These fields track the IP of the server you are trying to join (public/private), and the port you'll be joining on (should always be 1757 for most cases)
 
-### Community Servers
+### Saved & recent
+
+This shows you the servers you've favorited and joined recently.
+
+### Community servers
 
 This is the global community server listing. Any server who enabled that option will be broadcast in this menu, making it easier for people to play on servers.
 This is hosted by the team of The Modding Tavern themselves and is thus curated. This is an optional service not required for hosting and joining private servers but simply offered as a convenience.
@@ -40,7 +52,7 @@ This is hosted by the team of The Modding Tavern themselves and is thus curated.
 ### Tickets
 
 If you have a problem on a private server you're playing on, it's possible to select a server inside this menu and raising a ticket with the admin.
-If the admin responds to your ticket this button will flash, alerting you about it.
+If the admin responds to your ticket the "Server tickets" button in Setup & Tools will flash, alerting you about it.
 
 ### Remote Console
 
@@ -186,7 +198,7 @@ Do not share this token lightly as it will essentially make someone admin over y
 ### Setup button
 
 Installs Patch, MelonLoader and TavernLib, in that order. "Automatic Setup" does all three, or you can install, update or repair each row yourself.
-The button flashes while one of them is missing, outdated or damaged.
+While one of them is missing, outdated or damaged the button flashes, or on the client is highlighted.
 MelonLoader is pinned to v0.7.3 Open-Beta, the version mods need: any other version counts as outdated, and the launcher offers to replace it when it starts.
 If a download keeps failing, Setup uses the copy in the "Patch" folder when it can, and offers step-by-step instructions to install it by hand.
 
@@ -208,7 +220,7 @@ Be very careful enabling any addons that don't come preshipped with the official
 
 ### Wipe Cache button
 
-Deletes the launcher's saved settings (game path, username, last server, toggles) and closes it, so it starts fresh. If you're having severe trouble you can click this.
+Deletes the launcher's saved settings (game path, username, last server, toggles, pinned servers and launcher colors) and closes it, so it starts fresh. If you're having severe trouble you can click this.
 Your added mod sources and pinned mods are saved there too, so they are lost. Tokens, the patch and installed mods are not touched.
 
 ### Enhanced Debugging

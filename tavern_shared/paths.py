@@ -5,6 +5,7 @@ markers), regardless of which folder either .exe happens to run from.
 """
 import os
 import sys
+import json
 import shutil
 import hashlib
 
@@ -29,6 +30,15 @@ def _tavern_data_dir():
     try: os.makedirs(path, exist_ok=True)
     except Exception: pass
     return path
+
+def save_json(path, data):
+    """Writes data to path through a temporary file beside it, so a failed
+    write leaves the old file as it was. Raises OSError."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
 
 def _last_rejection_path():
     """Twin of TavernLib's TavernDirectories.LastRejection."""

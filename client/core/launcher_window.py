@@ -1,6 +1,7 @@
 """
-The main Client launcher window -- username/platform/destination fields,
-Setup/Mod Manager buttons, Check/Join Server, and the game log panel. Custom
+The main Client launcher window: what its buttons do, from settings and mod
+matching to starting the game. How it looks is client/core/dashboard, and the
+launch's progress goes to launch_flow.LaunchFlow for the dock to show. Custom
 asset syncing is NOT hardcoded here anymore: _do_launch calls
 run_post_auth_hooks() after every successful handshake (see launch_hooks
 for the local-server rule), and addons/custom_models/client.py is what
@@ -8,37 +9,26 @@ actually does anything at that point, if it's part of this build. Every
 game start goes through spawn_game(), so launch hooks see all of them.
 """
 import os
-import sys
 import time
 import json
 import socket
 import subprocess
 import threading
-import webbrowser
 import tkinter as tk
+from dataclasses import replace
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from urllib.parse import urlencode
 import urllib.request
 
-from tavern_shared.theme import (
-    BG, SURF, SURF2, BORDER, AMBER, AMBERDIM, PARCH, MUTED, GREEN, RED, CYAN, MONO,
-    _btn, _field, _hint, _section_label, _divider, _mk_combobox, _mk_scrollbar,
-)
-from tavern_shared.window_chrome import _start_hidden, _finish_dark_window, _set_window_icon, _header_crop_box
-from tavern_shared.help_pane import attach_help_tab
-from tavern_shared.screen_fit import ScreenFit
-from tavern_shared.assets import _HEADER_BANNER_IMG
-try:
-    from PIL import Image as _PILImage, ImageTk as _PILImageTk, ImageEnhance as _PILImageEnhance
-except ImportError:
-    pass
+from tavern_shared.theme import BG
+from tavern_shared.window_chrome import _start_hidden, _finish_dark_window, _set_window_icon
 from tavern_shared.log_tailer import GameLogTailer
 from tavern_shared.mod_install import (
     MELONLOADER_PINNED_NAME, _melonloader_installed, _tavernlib_installed, format_version,
     melonloader_pin_mismatch,
 )
 from tavern_shared.paths import (
-    _delete_last_rejection_file, _last_rejection_path, _record_launcher_path, quick_join_on, set_quick_join,
+    _delete_last_rejection_file, _last_rejection_path, _record_launcher_path, quick_join_on,
 )
 from tavern_shared.game_guard import any_game_running, confirm_while_game_running
 from tavern_shared import mods
@@ -48,12 +38,11 @@ from tavern_shared.log_archive import archive_log_now, should_auto_archive
 from client.core.mod_diff_window import ModDiffWindow
 
 from client.core.config import (
-    load_cfg, save_cfg, CONFIG_FILE, GAME_LOG_PATH, COMMUNITY_API, DISCORD_URL,
+    load_cfg, save_cfg, CONFIG_FILE, HISTORY_FILE, COLORS_FILE, WINDOW_FILE, GAME_LOG_PATH, COMMUNITY_API,
     PLATFORM_DISPLAY_TO_BACKEND, PLATFORM_LEGACY_TO_DISPLAY,
     USERNAME_MAX_LEN, _is_valid_username, _any_token_files_exist, _get_or_create_token,
     _known_ticket_hosts, _has_unseen_owner_reply,
 )
-from tavern_shared.flashing import start_flashing_button
 from client.core.auth import (
     AUTH_PORT, authenticate, ping_server, _resolve_ip_for_game, _valid_port, split_host_port,
     build_tokens, _headless_user_id, register_whitelist_application, send_mods, ticket_request,
@@ -62,12 +51,11 @@ from client.core.auth import (
 from client.core.launch_hooks import run_post_auth_hooks, run_launch_hooks, LaunchContext
 from tavern_shared.app_ready import run_app_ready
 from client.core.addon_hooks import build_launcher_actions, run_before_launch_hooks
-from client.core.community_browser import CommunityBrowser
-from client.core.server_list_panel import ServerListPanel
-from client.core.tickets_window import TicketsWindow
-from client.core.remote_console import RemoteConsoleWindow
 from client.core.tavernkeeper.window import TavernKeeperWindow
-from client.core.game_settings_window import GameSettingsWindow
+from client.core.launch_flow import LaunchFlow
+from client.core.launch_history import LaunchTarget
+from client.core.dashboard.dashboard import Dashboard
+from client.core.dashboard.viewport import place_window
 from client.version import APP_VERSION, UPDATE_APP_FOLDER
 
 try:
@@ -81,11 +69,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         _start_hidden(self)
         self.title("TavernLauncher - Client")
         self.configure(bg=BG)
-        # This is the one window players stare at while the log scrolls —
-        # letting it resize means the log area actually gets to use whatever
-        # space is available instead of being locked to one fixed height.
         self.resizable(True, True)
-        self.geometry("540x820")  # placeholder; resized to fit content below
         _set_window_icon(self)
         # Guarded rather than called unconditionally -- ttk.Style() is a
         # single global object shared across the whole app, and
@@ -109,6 +93,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         # at all. Manually typed IPs and Saved/Recent selections always reset
         # this back to "official", matching how they've always behaved.
         self._selected_kind = "official"
+        self._picked = None       # the LaunchTarget last picked from a list, for its name
         self._mods_list_cache = {}    # host -> (mods_hash, mods, untracked)
         self._rejoining = False     # the next launch is the rejoin after installing a server's mods
         self._server_untracked = []
@@ -117,333 +102,73 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         self._build_ui()
         self._load()
         _finish_dark_window(self)
-        attach_help_tab(self)
         run_app_ready(self, self._print)
         _record_launcher_path()
         self._check_rejection(None, None, startup=True)
 
     def deiconify(self):
-        self._screen_fit.fit_once()
+        place_window(self)
         super().deiconify()
 
     # ── UI ─────────────────────────────────────────────────────────────────────
 
     def _build_ui(self):
-        self._screen_fit = ScreenFit(self, BG)
-        body = self._screen_fit.body
-        self._header()
-
-        _section_label(body, "Path to 'A Township Tale.exe'")
-        pf = _field(body)
         self.v_exe = tk.StringVar()
         self.v_exe.trace_add("write", self._on_exe_changed)
-        tk.Entry(pf, textvariable=self.v_exe, bg=SURF, fg=PARCH,
-                 insertbackground=AMBER, relief="flat", font=("Consolas",10),
-                 bd=6).pack(side="left", fill="x", expand=True)
-        _btn(pf, "Browse", self._browse, font=("Segoe UI",9),
-             padx=10, pady=6).pack(side="right")
-        btn_row_mods = tk.Frame(body, bg=BG)
-        btn_row_mods.pack(fill="x", padx=20, pady=(4,0))
-        self._build_mod_buttons(btn_row_mods)
-        _btn(btn_row_mods, "🎮 Game Settings", self._open_game_settings,
-             font=("Segoe UI",9), pady=5, padx=10).pack(side="right")
-
-        _divider(body)
-
-        _section_label(body, "CHOOSE YOUR USERNAME")
-        nf = _field(body)
         self.v_username = tk.StringVar()
-        tk.Entry(nf, textvariable=self.v_username, bg=SURF, fg=PARCH,
-                 insertbackground=AMBER, relief="flat", font=("Consolas",10),
-                 bd=6).pack(fill="x")
-
-        _section_label(body, "CHOOSE YOUR PLATFORM")
-        pf2 = tk.Frame(body, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
-        pf2.pack(fill="x", padx=20, pady=(0,4))
         self.v_platform = tk.StringVar(value="SteamVR")
-        _mk_combobox(pf2, self.v_platform, ["SteamVR","Quest","Fly"])
-
-        _divider(body)
-
-        _section_label(body, "Destination (leave blank for localhost)")
-        sf = _field(body)
         self.v_ip = tk.StringVar()
         self.v_ip.trace_add("write", self._on_ip_changed)
-        ip_entry = tk.Entry(sf, textvariable=self.v_ip, bg=SURF, fg=PARCH,
-                 insertbackground=AMBER, relief="flat", font=("Consolas",10),
-                 bd=6)
-        ip_entry.pack(side="left", fill="x", expand=True)
-        # A typed or pasted "host:port" splits as the field is left.
-        ip_entry.bind("<FocusOut>", lambda e: self._take_host())
         self.v_port = tk.StringVar(value="1757")
-        tk.Entry(sf, textvariable=self.v_port, bg=SURF, fg=PARCH,
-                 insertbackground=AMBER, relief="flat", font=("Consolas",10),
-                 bd=6, width=6, justify="center").pack(side="left", padx=(4,0))
-
-        btn_row_dest = tk.Frame(body, bg=BG)
-        btn_row_dest.pack(fill="x", padx=20, pady=(4,0))
-        saved_btn = _btn(btn_row_dest, "⚑ Saved",             self._open_server_list,
-             font=("Segoe UI",9), pady=5, padx=10)
-        saved_btn.pack(side="left")
-        community_btn = _btn(btn_row_dest, "🌍 Community Servers", self._open_community,
-             font=("Segoe UI",9), pady=5, padx=10)
-        community_btn.pack(side="left", padx=6)
-        self._tickets_btn = _btn(btn_row_dest, "🎫 Tickets",           self._open_tickets,
-             font=("Segoe UI",9), pady=5, padx=10)
-        self._tickets_btn.pack(side="left", padx=(0,6))
-        self._has_unseen_ticket_reply = False
-        start_flashing_button(self._tickets_btn,
-            lambda: self._has_unseen_ticket_reply, normal_bg=SURF2, alert_bg=RED)
-        threading.Thread(target=self._poll_ticket_replies_loop, daemon=True).start()
-        console_btn = _btn(btn_row_dest, "🖥 Remote Console",    self._open_remote_console,
-             font=("Segoe UI",9), pady=5, padx=10)
-        console_btn.pack(side="left", padx=(0,6))
-        tk_btn = _btn(btn_row_dest, "🧩 TavernKeeper",     self._open_tavernkeeper,
-             font=("Segoe UI",9), pady=5, padx=10)
-        tk_btn.pack(side="left")
-
-        # ── Action area ──────────────────────────────────────────────────────
-        tk.Frame(body, bg=BORDER, height=1).pack(fill="x", padx=20, pady=6)
-
-        # Status line shown after Check Server, with Sync Mods beside it.
-        check_row = tk.Frame(body, bg=BG)
-        check_row.pack(fill="x", padx=22, pady=(0,4))
+        self.v_debug_helper = tk.BooleanVar(value=False)
+        self.v_show_melonloader = tk.BooleanVar(value=False)
+        self.v_quick_join = tk.BooleanVar(value=quick_join_on())
         self._check_status = tk.StringVar(value="")
-        self._check_label = tk.Label(check_row, textvariable=self._check_status,
-                 bg=BG, fg=MUTED, font=("Segoe UI",9),
-                 justify="left", anchor="w", wraplength=420)
-        self._check_label.pack(side="left")
-        self._sync_btn = _btn(check_row, "⇄ Sync Mods", self._on_sync_mods,
-                              font=("Segoe UI",9), pady=4, padx=10)
+        self._checking = False
+        self._has_unseen_ticket_reply = False
 
-        # Check Server, Join Server, and Menu Menu sit side by side.
-        # Checking is purely optional/informational now, never a gate on joining.
-        action_row = tk.Frame(body, bg=BG)
-        action_row.pack(fill="x", padx=20, pady=(0,4))
-        self._check_btn = _btn(action_row, "🔍  Check Server", self._do_check,
-                                font=("Georgia",12,"bold"), pady=14)
-        self._check_btn.pack(side="left", fill="x", expand=True, padx=(0,4))
-        self._action_btn = _btn(action_row, "⚔  Join Server", self._on_join_clicked,
-                                style="primary", font=("Georgia",12,"bold"), pady=14)
-        self._action_btn.pack(side="left", fill="x", expand=True, padx=(4,0))
-        self._menu_btn = _btn(action_row, "🏠  Main Menu", self._do_launch_menu, font=("Georgia",12,"bold"), pady=14)
-
+        self.launch = LaunchFlow(lambda: self.dashboard.refresh_launch())
+        self.dashboard = d = Dashboard(self)
+        self.log = d.log
+        # Addons have always reached these by name; button(key) is the hook for new ones.
+        self._setup_btn, self._mod_manager_btn = d.setup_button, d.mods_button
+        self._check_btn, self._action_btn, self._menu_btn = d.check_button, d.join_button, d.menu_button
         # Addon buttons go in by key (see addon_hooks), so they never have
         # to find a built-in button by its text.
-        self._button_rows = {"mods": btn_row_mods, "servers": btn_row_dest, "main": action_row}
+        self._button_rows = {"mods": d.mods_row, "servers": d.tools_row, "main": d.main_row}
         self._named_buttons = {
-            "setup": self._setup_btn, "mod_manager": self._mod_manager_btn,
-            "saved": saved_btn, "community": community_btn, "tickets": self._tickets_btn,
-            "remote_console": console_btn, "tavernkeeper": tk_btn,
-            "check": self._check_btn, "join": self._action_btn, "menu": self._menu_btn,
+            "setup": d.setup_button, "mod_manager": d.mods_button,
+            "saved": d.saved_button, "community": d.community_button, "tickets": d.tickets_button,
+            "remote_console": d.console_button, "tavernkeeper": d.keeper_button,
+            "check": d.check_button, "join": d.join_button, "menu": d.menu_button,
         }
         build_launcher_actions(self)
-
-        # ── Log ───────────────────────────────────────────────────────────────
-        log_header = tk.Frame(body, bg=BG)
-        log_header.pack(fill="x")
-        tk.Label(log_header, text="GAME LOG", bg=BG, fg=MUTED,
-                 font=("Georgia",8,"bold")).pack(side="left", padx=22, pady=(7,3))
-        self._archive_log_btn = _btn(log_header, "🗄 Archive Log", self._on_archive_log_click,
-             font=("Segoe UI",7), pady=2, padx=6)
-        self._archive_log_btn.pack(side="right", padx=(0,20))
-        lf = tk.Frame(body, bg=BG)
-        lf.pack(fill="both", expand=True, padx=20, pady=(0,8))
-        lb = tk.Frame(lf, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
-        lb.pack(fill="both", expand=True)
-        self.log = tk.Text(lb, bg=SURF, fg="#b09a78", font=MONO,
-                           relief="flat", bd=0, state="disabled", height=12,
-                           wrap="none")
-        sb = _mk_scrollbar(lb, self.log.yview)
-        sb.pack(side="right", fill="y")
-        self.log.config(yscrollcommand=sb.set)
-        self.log.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        for t,c in [("ok",GREEN),("warn",AMBER),("err",RED),
-                    ("cyan",CYAN),("dim",MUTED),("error",RED),
-                    ("info","#b09a78"),("debug",MUTED)]:
-            self.log.tag_config(t, foreground=c)
-
-        # ── Enhanced Debugging / Show MelonLoader toggles ────────────────────
-        df = tk.Frame(self, bg=BG)
-        df.pack(side="bottom", fill="x", padx=14, pady=(0,6), before=self._screen_fit.shell)
-        self._screen_fit.set_parts(df, self.log)
-        self.v_debug_helper = tk.BooleanVar(value=False)
-        tk.Checkbutton(df, text="Enhanced Debugging", variable=self.v_debug_helper,
-                       command=self._save, bg=BG, fg=MUTED, selectcolor=SURF,
-                       activebackground=BG, activeforeground=AMBER,
-                       padx=0, pady=0, borderwidth=0, highlightthickness=0,
-                       font=("Segoe UI",7)).pack(side="left")
-        self.v_show_melonloader = tk.BooleanVar(value=False)
-        tk.Checkbutton(df, text="Show MelonLoader", variable=self.v_show_melonloader,
-                       command=self._save, bg=BG, fg=MUTED, selectcolor=SURF,
-                       activebackground=BG, activeforeground=AMBER,
-                       padx=0, pady=0, borderwidth=0, highlightthickness=0,
-                       font=("Segoe UI",7)).pack(side="left", padx=(8,0))
-        self.v_quick_join = tk.BooleanVar(value=quick_join_on())
-        tk.Checkbutton(df, text="Quick Join", variable=self.v_quick_join,
-                       command=lambda: set_quick_join(self.v_quick_join.get()),
-                       bg=BG, fg=MUTED, selectcolor=SURF,
-                       activebackground=BG, activeforeground=AMBER,
-                       padx=0, pady=0, borderwidth=0, highlightthickness=0,
-                       font=("Segoe UI",7)).pack(side="left", padx=(8,0))
-        _btn(df, "🗑 Wipe Cache", self._wipe_cache,
-             font=("Segoe UI",7), pady=2, padx=6).pack(side="right")
-        self._addons_btn = _btn(df, "🧩 Addons", self._open_addons,
-             font=("Segoe UI",7), pady=2, padx=6)
-        self._addons_btn.pack(side="right", padx=(0,6))
+        threading.Thread(target=self._poll_ticket_replies_loop, daemon=True).start()
 
     def button(self, key):
         """A launcher button by key, built-in or an addon's (see addon_hooks), or None."""
         return self._named_buttons.get(key)
 
-    def _header(self):
-        body = self._screen_fit.body
-        h = tk.Frame(body, bg=SURF, height=64)
-        h.pack(fill="x"); h.pack_propagate(False)
-
-        canvas = tk.Canvas(h, bg=SURF, highlightthickness=0, bd=0)
-        canvas.pack(fill="both", expand=True)
-        self._header_canvas   = canvas
-        self._header_bg_photo = None
-        self._header_bg_item  = None
-        if _HEADER_BANNER_IMG is not None:
-            self._header_bg_item = canvas.create_image(0, 0, anchor="nw")
-
-        canvas.create_rectangle(0, 0, 4, 64, fill=AMBER, width=0)
-        canvas.create_text(18, 32, text="⚔", fill=AMBER, font=("Georgia",22), anchor="w")
-        canvas.create_text(66, 21, text="The Modding Tavern", fill=AMBER,
-                           font=("Georgia",14,"bold"), anchor="w")
-        canvas.create_text(66, 42, text=f"Client Launcher  ·  v{APP_VERSION}", fill=AMBER,
-                           font=("Segoe UI",9), anchor="w")
-
-        self._discord_btn = tk.Button(canvas, text="💬 Discord", bg=SURF2, fg=AMBER,
-                                      activebackground=AMBERDIM, activeforeground="#ffd080",
-                                      relief="flat", bd=0, cursor="hand2",
-                                      font=("Segoe UI",9,"bold"), padx=10, pady=4,
-                                      command=lambda: webbrowser.open(DISCORD_URL))
-        self._discord_btn_item = canvas.create_window(0, 32, anchor="e", window=self._discord_btn)
-
-        # Token badge — a real Button (for its existing click/animation
-        # logic) embedded onto the canvas so it layers correctly over the
-        # banner image; created hidden, _show_token_button() reveals it.
-        self._token_note = (
-            "A token file has been created for you. This file is used to prove who you "
-            "are when connecting to a server with your chosen username. It can be found "
-            "in your %AppData%\\Roaming\\TheModdingTavern\\tokens folder. Make sure to keep "
-            "this file safe, as you won't be able to connect with this account if it is "
-            "lost. If you do lose it - please reach out to the server owner to get it back."
-        )
-        self._token_animating = False
-        self._token_anim_job  = None
-        self._token_anim_phase = 0
-        self._token_btn = tk.Button(canvas, text="🔑 Token", bg=SURF2, fg=AMBER,
-                                    activebackground=AMBERDIM, activeforeground="#ffd080",
-                                    relief="flat", bd=0, cursor="hand2",
-                                    font=("Segoe UI",9,"bold"), padx=10, pady=4,
-                                    command=self._on_token_button_click)
-        self._token_btn_item = canvas.create_window(0, 32, anchor="e",
-                                                     window=self._token_btn, state="hidden")
-
-        canvas.bind("<Configure>", self._on_header_resize)
-        tk.Frame(body, bg=BORDER, height=1).pack(fill="x")
-
-    def _on_header_resize(self, event):
-        """Rescales the banner to fill the header exactly, and keeps the
-        Discord/token badges right-aligned — none of this reflows on its
-        own, since a Canvas doesn't auto-stretch or reposition children."""
-        w, hgt = event.width, event.height
-        if w < 2 or hgt < 2:
-            return
-        if _HEADER_BANNER_IMG is not None and self._header_bg_item is not None:
-            try:
-                box = _header_crop_box(_HEADER_BANNER_IMG.width, _HEADER_BANNER_IMG.height, w, hgt)
-                resized = _HEADER_BANNER_IMG.crop(box).resize((w, hgt), _PILImage.LANCZOS)
-                # Uniform darken so the amber/parchment text stays legible
-                # regardless of which part of the artwork ends up behind it.
-                resized = _PILImageEnhance.Brightness(resized).enhance(0.5)
-                photo = _PILImageTk.PhotoImage(resized)
-                self._header_canvas.itemconfig(self._header_bg_item, image=photo)
-                self._header_bg_photo = photo  # keep a reference or Tk drops it
-            except Exception:
-                pass
-        self._header_canvas.coords(self._discord_btn_item, w - 14, hgt // 2)
-        discord_w = self._discord_btn.winfo_reqwidth()
-        self._header_canvas.coords(self._token_btn_item, w - 14 - discord_w - 10, hgt // 2)
-
-    # ── Token badge / animation ─────────────────────────────────────────────
+    # ── Token file ──────────────────────────────────────────────────────────
 
     def _show_token_button(self):
-        """Reveal the token badge. Called at startup if a token file already
-        exists, and after every successful connection. Only starts the
-        flash if the player hasn't already clicked through the "Yes, I
-        understand" acknowledgment — once they have, it stays a plain,
-        non-flashing button for the rest of time, on this machine."""
-        if self._header_canvas.itemcget(self._token_btn_item, "state") != "normal":
-            self._header_canvas.itemconfigure(self._token_btn_item, state="normal")
-            # Position it correctly immediately — otherwise it sits at the
-            # placeholder (0, ...) coordinate from creation until the next
-            # window resize happens to trigger a reposition. Same formula as
-            # _on_header_resize: left of the always-visible Discord button.
-            w   = self._header_canvas.winfo_width()
-            hgt = self._header_canvas.winfo_height()
-            discord_w = self._discord_btn.winfo_reqwidth()
-            self._header_canvas.coords(self._token_btn_item, w - 14 - discord_w - 10, hgt // 2)
-        if not self._token_animating and not load_cfg().get("token_ack", False):
-            self._start_token_animation()
-
-    def _start_token_animation(self):
-        self._token_animating = True
-        self._token_anim_phase = 0
-        self._animate_token_btn()
-
-    def _stop_token_animation(self):
-        self._token_animating = False
-        if self._token_anim_job:
-            try: self.after_cancel(self._token_anim_job)
-            except Exception: pass
-            self._token_anim_job = None
-        try: self._token_btn.config(bg=SURF2, fg=AMBER)
-        except Exception: pass
-
-    def _animate_token_btn(self):
-        if not self._token_animating: return
-        bg, fg = (SURF2, AMBER) if self._token_anim_phase % 2 == 0 else ("#5a3d0e", "#ffd080")
-        try: self._token_btn.config(bg=bg, fg=fg)
-        except Exception: return
-        self._token_anim_phase += 1
-        self._token_anim_job = self.after(450, self._animate_token_btn)
-
-    def _on_token_button_click(self):
-        win = tk.Toplevel(self)
-        _start_hidden(win)
-        win.title("About Your Token File")
-        win.configure(bg=BG)
-        win.resizable(False, False)
-        _set_window_icon(win)
-        tk.Label(win, text=self._token_note, bg=BG, fg=PARCH, justify="left",
-                 wraplength=360, font=("Segoe UI",9)).pack(padx=20, pady=(20,16))
-
-        def _ack():
-            cfg = load_cfg()
-            cfg["token_ack"] = True
-            save_cfg(cfg)
-            self._stop_token_animation()
-            win.destroy()
-
-        _btn(win, "Yes, I understand", _ack, "primary",
-             font=("Segoe UI",10,"bold"), pady=10).pack(fill="x", padx=20, pady=(0,20))
-        win.update_idletasks()
-        win.geometry(f"400x{win.winfo_reqheight()}")
-        _finish_dark_window(win)
-        win.transient(self)
-        win.grab_set()
-        # Mid-join, the mod comparison opening next would grab the input.
-        win.wait_window()
+        """Offers the token explainer. Called at startup if a token file already
+        exists, and after every successful connection. It flashes until the
+        player has clicked through the "Yes, I understand" acknowledgment once
+        on this machine."""
+        self.dashboard.show_token(flash=not load_cfg().get("token_ack", False))
 
     # ── Setup / Mod Manager hooks (see LauncherCommon) ─────────────────────────
 
-    def _setup_window_kwargs(self):
-        return {"is_game_running": self._game_is_running}
+    def _show_setup(self, exe, install_melonloader=False):
+        return self.dashboard.open_setup(exe, install_melonloader)
+
+    def _refresh_tool_states(self):
+        super()._refresh_tool_states()
+        self.dashboard.refresh()
+
+    def _set_mod_manager_badge(self, count):
+        self.dashboard.show_warnings(self._setup_needs_attention, count)
 
     def _mod_manager_kwargs(self):
         return {"is_game_running": self._game_is_running}
@@ -453,12 +178,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
 
     def _alert_probe_done(self, te_installed):
         """Main Menu needs TavernEssentials, which fills its server boards."""
-        packed = self._menu_btn.winfo_manager() == "pack"
-        if te_installed and not packed:
-            self._menu_btn.pack(side="left", fill="x", expand=True, padx=(4, 0),
-                                after=self._action_btn)
-        elif not te_installed and packed:
-            self._menu_btn.pack_forget()
+        self.dashboard.show_menu_button(bool(te_installed))
 
     # ── Persistence ────────────────────────────────────────────────────────────
 
@@ -533,17 +253,19 @@ class ClientLauncher(LauncherCommon, tk.Tk):
 
     def _wipe_cache(self):
         if not messagebox.askyesno("Wipe Launcher Cache",
-                "This will delete this launcher's saved settings file:\n\n"
+                "This will delete this launcher's saved settings:\n\n"
                 f"{CONFIG_FILE}\n\n"
                 "That includes your saved username, game path, last server "
-                "IP, and toggle preferences — giving you a completely fresh, "
+                "IP, and toggle preferences, along with your pinned servers "
+                "and launcher colors — giving you a completely fresh, "
                 "unconfigured launcher next time it starts.\n\n"
                 "Your token files, patch, and installed mods are NOT affected.\n\n"
                 "This cannot be undone. Continue?", icon="warning", parent=self):
             return
         try:
-            if os.path.isfile(CONFIG_FILE):
-                os.remove(CONFIG_FILE)
+            for path in (CONFIG_FILE, HISTORY_FILE, COLORS_FILE, WINDOW_FILE):
+                if os.path.isfile(path):
+                    os.remove(path)
             messagebox.showinfo("Cache Wiped",
                 "Launcher cache cleared. The app will now close — "
                 "reopen it for a fresh start.", parent=self)
@@ -557,30 +279,36 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             filetypes=[("Executable","*.exe"),("All","*.*")])
         if p: self.v_exe.set(p.replace("/","\\")); self._save()
 
-    def _open_server_list(self):
-        def on_select(ip, name, port="1757"):
-            host, typed_port = split_host_port(ip)
-            self.v_ip.set(host); self.v_port.set(str(typed_port or port))
-            self._selected_kind = "official"; self._save()
-        ServerListPanel(self, on_select)
+    def _pick_target(self, target, platform=False):
+        """Fills in a server from a list; platform also goes back to the one it
+        was last joined with."""
+        self.v_ip.set(target.host)
+        self.v_port.set(target.port)
+        self._selected_kind = target.kind    # after v_ip, whose trace resets it
+        self._picked = target
+        if platform and target.platform:
+            self.v_platform.set(target.platform)
+        self._save()
 
-    def _open_community(self):
-        def on_select(ip, name, kind, port="1757"):
-            host, typed_port = split_host_port(ip)
-            self.v_ip.set(host); self.v_port.set(str(typed_port or port))
-            self._selected_kind = kind; self._save()
-        CommunityBrowser(self, on_select)
-
-    def _open_tickets(self):
-        TicketsWindow(self, default_host=split_host_port(self.v_ip.get())[0],
-                     default_username=self.v_username.get().strip())
+    def _current_target(self, label=None):
+        """The fields as a LaunchTarget, or None while they aren't one. Its name
+        is the picked server's while the address still is, else label."""
+        host, port = split_host_port(self.v_ip.get())
+        try:
+            target = LaunchTarget(host or "127.0.0.1", port or _valid_port(self.v_port.get()),
+                                  self._selected_kind, self.v_platform.get(), label)
+        except ValueError:
+            return None
+        if self._picked is not None and self._picked.key == target.key and self._picked.label:
+            return replace(target, label=self._picked.label)
+        return target
 
     def _poll_ticket_replies_loop(self):
         """Runs in a background thread for the life of the app -- checks
         every server the user has ever opened a ticket against for a new
         owner reply, purely to drive the flashing Tickets button. Never
         touches the UI directly except through the plain bool flag below,
-        which start_flashing_button's own .after() loop reads safely from
+        which flash_button's own .after() loop reads safely from
         the main thread."""
         while True:
             try:
@@ -601,12 +329,6 @@ class ClientLauncher(LauncherCommon, tk.Tk):
                 pass
             time.sleep(30)
 
-    def _open_remote_console(self):
-        win = RemoteConsoleWindow(self)
-        host = split_host_port(self.v_ip.get())[0]
-        if host:
-            win.v_host.set(host)
-
     def _open_tavernkeeper(self):
         win = TavernKeeperWindow(self)
         host = split_host_port(self.v_ip.get())[0]
@@ -615,14 +337,6 @@ class ClientLauncher(LauncherCommon, tk.Tk):
 
     def _game_is_running(self):
         return any_game_running(self._game_procs)
-
-    def _open_addons(self):
-        from client.core import addon_loader
-        from tavern_shared.addon_manager_window import AddonManagerWindow
-        AddonManagerWindow(self, addon_loader, "Client", get_game_dir=self._current_game_dir)
-
-    def _open_game_settings(self):
-        GameSettingsWindow(self)
 
     def _current_game_dir(self):
         exe = self.v_exe.get().strip()
@@ -650,10 +364,12 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         self._checked_display = None
         self._checked_mods_hash = None
         self._selected_kind = "official"
-        self._check_status.set("")
-        try: self._check_label.config(fg=MUTED)
-        except: pass
-        self._show_sync_button(False)
+        self._set_check_status("")
+        self.dashboard.show_sync(False)
+
+    def _set_check_status(self, text, tone="SECONDARY"):
+        self._check_status.set(text)
+        self.dashboard.show_check(tone)
 
     # ── Log helpers ─────────────────────────────────────────────────────────
 
@@ -664,6 +380,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         self.log.config(state="normal")
         self.log.insert("end", f"[{time.strftime('%H:%M:%S')}] {msg}\n", tag)
         self.log.see("end"); self.log.config(state="disabled")
+        self.dashboard.update_recent_activity()
         self.update_idletasks()
 
     def _start_log_tailer(self):
@@ -682,7 +399,10 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         # renaming the file -- pause it, archive, then restart it.
         def worker():
             self._tailer.stop_and_wait(timeout=2)
-            ok, result, locked = archive_log_now(GAME_LOG_PATH)
+            try:
+                ok, result, locked = archive_log_now(GAME_LOG_PATH)
+            except Exception as e:     # a join is waiting for on_done
+                ok, result, locked = False, str(e), False
             self.after(0, self._start_log_tailer)
             self.after(0, lambda: on_done(ok, result, locked))
         threading.Thread(target=worker, daemon=True).start()
@@ -734,25 +454,47 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             return {}
         return {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 
+    def _launch_ready(self):
+        """Whether the game path and username will do for a launch; the dock
+        says what's missing."""
+        exe, username = self.v_exe.get().strip(), self.v_username.get().strip()
+        if not exe or not os.path.isfile(exe):
+            self.launch.fail("Browse to 'A Township Tale.exe' in Setup & Tools.", "setup", "Game not found")
+        elif not username:
+            self.launch.fail("Enter your username before launching.", "player", "Username needed")
+        elif len(username) > USERNAME_MAX_LEN:
+            self.launch.fail(f"Usernames can be at most {USERNAME_MAX_LEN} characters.", "player",
+                             "Username is too long")
+        elif not _is_valid_username(username):
+            self.launch.fail("Usernames can only contain letters, numbers, spaces, hyphens, and underscores.",
+                             "player", "Check the username")
+        else:
+            return True
+        return False
+
     def _on_join_clicked(self):
-        # Asked before anything else, so no game-folder write precedes it.
-        if not confirm_while_game_running(
-                self, self._game_is_running,
-                "Joining a server (which first re-syncs your mods)"):
-            self._print("The game is already running; close it first, then "
-                        "join again.", "warn")
+        if self.launch.busy:
             return
-        # Archive the previous log before joining.
-        self._action_btn.config(state="disabled")
-        self._archive_log_with_tailer_paused(self._on_pre_join_archive_done)
+        with self.launch.step("join") as ok:
+            if not ok or not self._launch_ready():
+                return
+            # Asked before anything else, so no game-folder write precedes it.
+            if not confirm_while_game_running(
+                    self, self._game_is_running,
+                    "Joining a server (which first re-syncs your mods)"):
+                self._print("The game is already running; close it first, then "
+                            "join again.", "warn")
+                self.launch.stop("The game is already running. Close it, then join again.")
+                return
+            # Archive the previous log before joining.
+            self.launch.wait("Preparing to join", "Archiving the previous game log.")
+            self._archive_log_with_tailer_paused(self._on_pre_join_archive_done)
 
     def _on_pre_join_archive_done(self, ok, result, locked):
         if ok:
             self._print(f"Log archived to {result}", "ok")
         elif not locked and result != "No active log file found to archive.":
             self._print(f"Couldn't archive previous log: {result}", "err")
-        # Both launch paths can return early, which would leave Join greyed out.
-        self._action_btn.config(state="normal")
         if self._selected_kind == "headless":
             self._do_launch_headless()
         else:
@@ -763,18 +505,14 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             # No port-1762 auth gate exists on these — there's nothing to
             # check. Say so plainly instead of attempting a doomed connection
             # that would just read as a generic failure.
-            self._check_status.set(
+            self._set_check_status(
                 "Direct-connect (headless) server — no health check available. "
-                "Just press Join Server.")
-            try: self._check_label.config(fg=MUTED)
-            except: pass
+                "Just press Join server.")
             return
         ip   = self._take_host()
         host = ip if ip else "127.0.0.1"
-        self._check_btn.config(state="disabled")
-        self._check_status.set(f"Checking {host}…")
-        try: self._check_label.config(fg=MUTED)
-        except: pass
+        self._checking = True
+        self._set_check_status(f"Checking {host}…")
         threading.Thread(target=self._run_check, args=(host,), daemon=True).start()
 
     def _run_check(self, host):
@@ -811,11 +549,10 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         self._checked_host = host
         self._checked_display = display_host
         self._checked_mods_hash = mods_hash
-        self._check_status.set(msg)
-        self._check_label.config(fg=GREEN)
-        self._check_btn.config(state="normal")
+        self._checking = False
+        self._set_check_status(msg, "STATUS_OK")
         # Zero counts: syncing to no mods still deactivates what's active here.
-        self._show_sync_button(mods_count is not None)
+        self.dashboard.show_sync(mods_count is not None)
         # The server just told us its actual configured port — trust that
         # over whatever was already in the field, since it's the ground truth.
         if game_port:
@@ -826,18 +563,11 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         self._checked_host = None
         self._checked_display = None
         self._checked_mods_hash = None
-        self._check_status.set(msg)
-        self._check_label.config(fg=RED)
-        self._check_btn.config(state="normal")
-        self._show_sync_button(False)
+        self._checking = False
+        self._set_check_status(msg, "STATUS_ERROR")
+        self.dashboard.show_sync(False)
 
     # ── Mod reconciliation ────────────────────────────────────────────────────
-
-    def _show_sync_button(self, show):
-        if show:
-            self._sync_btn.pack(side="right", padx=(8,0))
-        else:
-            self._sync_btn.pack_forget()
 
     def _get_server_mods(self, host, mods_hash=None):
         """The server's mods list, cached per host against its mods_hash, or
@@ -891,11 +621,6 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         self._reconcile_mods(host, exe, display=display,
                              mods_hash=self._checked_mods_hash)
 
-    def _set_sync_busy(self, busy):
-        state = "disabled" if busy else "normal"
-        for btn in (self._sync_btn, self._check_btn, self._action_btn):
-            btn.config(state=state)
-
     def _open_mod_diff(self, plan, server_mods, game_dir, host, joining,
                        on_applied=None, on_cancel=None, display_host=None,
                        scene=None):
@@ -919,7 +644,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
 
     def _apply_mod_plan(self, win, game_dir, plan, on_applied, host=None,
                         was_declined=(), was_deactivating=(), scene=None):
-        self._set_sync_busy(True)
+        self.launch.set_syncing(True)
         cfg = load_cfg()
         if host:
             # Saved before rendering, so the choice survives a failed apply.
@@ -940,8 +665,10 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             win.set_status(msg)
 
         def failed(err):
-            self._set_sync_busy(False)
+            self.launch.set_syncing(False)
             self._print(f"Applying the mod changes failed: {err}", "err")
+            if self.launch.busy:
+                self.launch.fail(str(err), title="Couldn’t match the server’s mods")
             win.apply_finished(False, f"Couldn't apply the changes: {err}")
 
         # plan_join never resolved a mod whose decline was taken back, so it
@@ -994,12 +721,12 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         if not (_melonloader_installed(game_dir) and _tavernlib_installed(game_dir)):
             return "skip", ("Community mods need MelonLoader and TavernLib "
                             "installed before they can load. Install them from "
-                            "the Setup window first.")
+                            "Setup first.")
         wrong_ml = melonloader_pin_mismatch(game_dir)
         if wrong_ml:
             self._print(f"This game has MelonLoader {format_version(wrong_ml)}, but mods need "
                         f"{MELONLOADER_PINNED_NAME}, so they may not load. Install it from "
-                        f"the Setup window.", "warn")
+                        "Setup.", "warn")
 
         try:
             adopted = mods.adopt_installed_mods(game_dir, CLIENT_TARGET)
@@ -1079,20 +806,26 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         and a server with nothing to sync against fails open."""
         joining = then is not None
         game_dir = os.path.dirname(exe)
-        self._set_sync_busy(True)
+        if joining:
+            self.launch.wait("Checking mods", "Comparing your mods with this server.")
+        self.launch.set_syncing(True)
 
         def abort(msg=None, tag="err"):
             if msg:
                 self._print(msg, tag)
             self._rejoining = False   # so a later join asks again
-            self._set_sync_busy(False)
+            self.launch.set_syncing(False)
+            if joining and tag == "err":
+                self.launch.fail(msg, title="Couldn’t match the server’s mods")
+            elif joining:
+                self.launch.stop(msg)
 
         def verify(server_mods, win=None):
             def check_failed(e):
                 abort(f"Couldn't check your mods after applying: {e}")
                 if win is not None:
                     win.apply_finished(False, f"Couldn't check your mods: {e}")
-            self._set_sync_busy(True)
+            self.launch.set_syncing(True)
             run_bg(self, lambda: self._post_render_check(game_dir, server_mods),
                    on_ok=lambda result: verified(*result, win=win),
                    on_err=check_failed)
@@ -1111,7 +844,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
                 return
             for warning in warnings:
                 self._print(warning, "warn")
-            self._set_sync_busy(False)
+            self.launch.set_syncing(False)
             if joining:
                 if win is not None:
                     win.apply_finished(True)      # closes it; the launch follows
@@ -1128,7 +861,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             if kind == "skip":
                 if joining:
                     self._print(payload, "warn")
-                    self._set_sync_busy(False)
+                    self.launch.set_syncing(False)
                     then(installed)               # fail open, never block a join
                 else:
                     abort(payload, "warn")
@@ -1140,6 +873,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             plan, server_mods = payload
             if plan.blocking:
                 # Shown read-only: it names a source to add, or there is none.
+                blocked = None
                 if joining:
                     reasons = []
                     if plan.missing:
@@ -1150,9 +884,8 @@ class ClientLauncher(LauncherCommon, tk.Tk):
                     if plan.withdrawn:
                         reasons.append("have been withdrawn, so the host needs to update them "
                                        "(the comparison says why)")
-                    self._print("This server needs mods that "
-                                + " or ".join(reasons) + "; not launching.", "err")
-                abort()
+                    blocked = "This server needs mods that " + " or ".join(reasons) + "; not launching."
+                abort(blocked)
                 self._open_mod_diff(plan, server_mods, game_dir, host, joining,
                                     display_host=display)
                 return
@@ -1166,6 +899,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             # that fit in the game's message): no window, unless a pin needs a choice.
             if joining and (quick_join_on() or self._rejoining) and not plan.pin_conflicts:
                 self._print("Matching this server's mods.", "warn")
+                self.launch.wait("Matching mods", "Installing the versions this server uses.")
                 run_bg(self, lambda: mods.render_active_set(
                            game_dir, plan, lambda m: self.after(0, lambda: self._print(m, "dim")),
                            lambda i, s: None),
@@ -1177,9 +911,11 @@ class ClientLauncher(LauncherCommon, tk.Tk):
                 if joining and not win.apply_attempted:
                     abort("Mod changes declined; not launching.", "warn")
                 else:
-                    self._set_sync_busy(False)
+                    self.launch.set_syncing(False)
 
-            self._set_sync_busy(False)
+            self.launch.set_syncing(False)
+            if joining:
+                self.launch.wait("Review mod changes", "Choose what to change in the Mod Comparison window.")
             self._open_mod_diff(
                 plan, server_mods, game_dir, host, joining,
                 on_applied=lambda win: verify(server_mods, win),
@@ -1237,6 +973,11 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         return False
 
     def _do_launch(self, password, _token_state=None):
+        with self.launch.step("join") as ok:
+            if ok and self._launch_ready():
+                self._authenticate_and_launch(password, _token_state)
+
+    def _authenticate_and_launch(self, password, _token_state):
         exe      = self.v_exe.get().strip()
         username = self.v_username.get().strip()
         platform = self.v_platform.get()
@@ -1253,25 +994,8 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         # time — even though it's the same account on the same server.
         host = _resolve_ip_for_game(display_host)
 
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Not found",
-                "Could not find the game.\nPlease browse to 'A Township Tale.exe'.", parent=self)
-            return
-        if not username:
-            messagebox.showerror("Missing name",
-                "Please enter your username before connecting.", parent=self)
-            return
-        if len(username) > USERNAME_MAX_LEN:
-            messagebox.showerror("Name too long",
-                f"Usernames can be at most {USERNAME_MAX_LEN} characters.", parent=self)
-            return
-        if not _is_valid_username(username):
-            messagebox.showerror("Invalid name",
-                "Usernames can only contain letters, numbers, spaces, hyphens, and underscores.", parent=self)
-            return
-
         self._save()
-        self._action_btn.config(state="disabled")
+        self.launch.stage("Connecting to the server", "Waiting for the server to verify your username.")
         self._print(f"Authenticating '{username}'…", "dim")
 
         # Resolve (and, on first contact with this server, create) the token
@@ -1285,15 +1009,16 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         user_id, error, scene_arg = authenticate(host, username, token, password=password)
 
         if error == "NEEDS_PASSWORD":
-            self._action_btn.config(state="normal")
             pw = simpledialog.askstring("Password Required",
                 "This server requires a password:", show="*", parent=self)
-            if pw: self._do_launch(password=pw,
-                                    _token_state=(token, token_is_new, had_token_before))
+            if pw:
+                self._do_launch(password=pw, _token_state=(token, token_is_new, had_token_before))
+            else:
+                self.launch.stop("This server needs a password.")
             return
 
         if error == "NOT_WHITELISTED":
-            self._action_btn.config(state="normal")
+            self.launch.stop("You aren't on this server's whitelist yet.")
             if messagebox.askyesno("Whitelist Required",
                     "This server requires a whitelist, and you're not on it yet.\n\n"
                     "Would you like to apply to this server?", parent=self):
@@ -1312,18 +1037,18 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             detail = error.split("::", 1)[1]
             self._print(f"No official auth service at {host}:{AUTH_PORT} — "
                         "checking community list for a headless registration…", "warn")
+            self.launch.stage("Checking server type", "Looking this server up in Community servers.")
             if self._try_headless_fallback(display_host, host):
                 return
-            self._print(f"Rejected: Cannot reach server at {host}:{AUTH_PORT} — {detail}", "err")
-            self._action_btn.config(state="normal")
-            return
+            error = f"Cannot reach server at {host}:{AUTH_PORT} — {detail}"
 
         if error:
             self._print(f"Rejected: {error}", "err")
-            self._action_btn.config(state="normal")
+            self.launch.fail(error)
             return
 
         self._print(f"Welcomed as {username} (ID {user_id})", "ok")
+        self.launch.stage("Server accepted", "Getting the game ready.")
         # Hooks written as fn(host, log_fn) are still skipped for localhost:
         # custom_models' resync clears and repopulates the flat CustomAssets/
         # folder that TavernLib reads from, whether the game process is your
@@ -1336,26 +1061,35 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         if token_is_new and not had_token_before:
             # The very first token file this launcher has ever created on this
             # machine — open the explainer immediately instead of waiting for a click.
-            self._on_token_button_click()
+            self.dashboard.open_token()
 
         # Record in recent — use server_name from last ping if available
-        cfg = load_cfg()
         sv_name = display_host
         status_text = self._check_status.get()
         if status_text.startswith("✔"):
             # Parse the server name out of the status line "✔  ServerName  —  Xms"
             try: sv_name = status_text.split("✔")[1].split("—")[0].strip()
             except: pass
-        recent = [r for r in cfg.get("recent_servers",[]) if r.get("ip") != display_host]
-        recent.insert(0, {"name": sv_name, "ip": display_host, "port": self.v_port.get()})
-        cfg["recent_servers"] = recent[:20]
-        save_cfg(cfg)
+        target = self._remember_recent(display_host, sv_name)
 
         self._reconcile_mods(host, exe, lambda installed: self._launch_game(
             exe, ip, host, platform, username, user_id, token,
             lambda: self._do_launch(password=None),
-            scene_arg=scene_arg, installed=installed, kind="join", label=sv_name),
+            scene_arg=scene_arg, installed=installed, kind="join", label=sv_name, target=target),
             scene=mods.scene_from_arg(scene_arg))
+
+    def _remember_recent(self, address, name):
+        """Puts a server at the top of the recent ones. Returns it as a
+        LaunchTarget for Continue playing, or None if it can't be one."""
+        target = self._current_target(label=name if name != address else None)
+        cfg = load_cfg()
+        recent = [r for r in cfg.get("recent_servers",[]) if r.get("ip") != address]
+        recent.insert(0, {"name": (target and target.label) or name, "ip": address,
+                          "port": self.v_port.get(), "kind": self._selected_kind,
+                          "platform": self.v_platform.get()})
+        cfg["recent_servers"] = recent[:20]
+        save_cfg(cfg)
+        return target
 
     def _mods_list(self, game_dir, installed=None):
         """{id: version} of the enabled mods, for set_mods; None when Mods/ can't be read."""
@@ -1368,9 +1102,25 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             return None
 
     def _launch_game(self, exe, ip, host, platform, username, user_id, token,
-                     relaunch, scene_arg=None, installed=None, kind="join", label=None):
+                     relaunch, scene_arg=None, installed=None, kind="join", label=None,
+                     target=None):
         """The shared tail of both join paths; `installed` is what the verify
-        read, for the mod list. A headless join has no token and no handshake."""
+        read, for the mod list. A headless join has no token and no handshake.
+        Matching the mods ran in the background, so this is a step of its own."""
+        with self.launch.step("join") as ok:
+            if not ok:
+                return
+            self.launch.stage("Starting the game")
+            proc = self._start_join(exe, ip, host, platform, username, user_id, token,
+                                    scene_arg, installed, kind, label)
+            if not proc:
+                return
+            threading.Thread(target=self._watch_for_rejection,
+                             args=(proc, host, relaunch), daemon=True).start()
+            self.launch.started(self.dashboard.record_launch(target))
+
+    def _start_join(self, exe, ip, host, platform, username, user_id, token,
+                    scene_arg, installed, kind, label):
         mods_list = self._mods_list(os.path.dirname(exe), installed) if token else None
         if mods_list is not None:
             error = send_mods(host, username, token, mods_list)
@@ -1406,12 +1156,8 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         _delete_last_rejection_file()
 
         self._print(f"Launching on {platform or 'default'}…", "warn")
-        proc = self.spawn_game(kind, args, host=host, port=_valid_port(self.v_port.get()),
+        return self.spawn_game(kind, args, host=host, port=_valid_port(self.v_port.get()),
                                label=label)
-        if proc:
-            threading.Thread(target=self._watch_for_rejection,
-                             args=(proc, host, relaunch), daemon=True).start()
-        self._action_btn.config(state="normal")
 
     def _watch_for_rejection(self, proc, host, relaunch):
         """On a thread: after the game exits, reads the last_rejection.json
@@ -1463,6 +1209,8 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         self._do_launch(password=None)
 
     def _offer_rejection_recovery(self, payload, relaunch):
+        if self.launch.busy or self.launch.syncing:
+            return                  # already matching mods, for this server or another
         missing = payload.get("missing") or []
         names = "\n".join(f"  • {m['id']} {m['version']}" for m in missing)
         server = payload.get("server_name") or "That server"
@@ -1479,7 +1227,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
 
         exe = self.v_exe.get().strip()
         game_dir = os.path.dirname(exe)
-        self._action_btn.config(state="disabled")
+        self.launch.set_syncing(True)
         self._print("Recovering the missing mods…", "warn")
 
         def recover():
@@ -1493,16 +1241,21 @@ class ClientLauncher(LauncherCommon, tk.Tk):
                self._recovery_failed)
 
     def _recovery_failed(self, err):
-        self._action_btn.config(state="normal")
+        self.launch.set_syncing(False)
         messagebox.showerror("Recovery failed", str(err), parent=self)
 
     def _recovery_done(self, relaunch):
-        self._action_btn.config(state="normal")
+        self.launch.set_syncing(False)
         self._print("Recovered the missing mods, rejoining…", "ok")
         self._rejoining = True
         relaunch()
 
     def _do_launch_headless(self):
+        with self.launch.step("join") as ok:
+            if ok and self._launch_ready():
+                self._launch_without_auth()
+
+    def _launch_without_auth(self):
         """Same launch as _do_launch, minus the port-1762 handshake entirely —
         for servers hosted directly via the game itself with no auth gate.
         user_id has no server to come from here, so it's derived locally
@@ -1516,42 +1269,28 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         ip       = self._take_host()
         host     = ip if ip else "127.0.0.1"
 
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Not found",
-                "Could not find the game.\nPlease browse to 'A Township Tale.exe'.", parent=self)
-            return
-        if not username:
-            messagebox.showerror("Missing name",
-                "Please enter your username before connecting.", parent=self)
-            return
-        if len(username) > USERNAME_MAX_LEN:
-            messagebox.showerror("Name too long",
-                f"Usernames can be at most {USERNAME_MAX_LEN} characters.", parent=self)
-            return
-        if not _is_valid_username(username):
-            messagebox.showerror("Invalid name",
-                "Usernames can only contain letters, numbers, spaces, hyphens, and underscores.", parent=self)
-            return
-
         self._save()
-        self._action_btn.config(state="disabled")
         self._print(f"Joining headless server directly (no auth gate) as '{username}'…", "warn")
 
         user_id = _headless_user_id(username)
 
-        cfg = load_cfg()
-        recent = [r for r in cfg.get("recent_servers",[]) if r.get("ip") != host]
-        recent.insert(0, {"name": host, "ip": host, "port": self.v_port.get()})
-        cfg["recent_servers"] = recent[:20]
-        save_cfg(cfg)
+        target = self._remember_recent(host, host)
 
         # What the game connects to, and so what a rejection records.
         resolved_host = _resolve_ip_for_game(host)
         self._reconcile_mods(resolved_host, exe, lambda installed: self._launch_game(
             exe, ip, resolved_host, platform, username, user_id, "",
-            self._do_launch_headless, installed=installed, kind="headless", label=host))
+            self._do_launch_headless, installed=installed, kind="headless", label=host,
+            target=target))
 
     def _do_launch_menu(self):
+        if self.launch.busy:
+            return
+        with self.launch.step("menu") as ok:
+            if ok and self._launch_ready():
+                self._launch_menu()
+
+    def _launch_menu(self):
         """Launches the game into its main menu instead of a server.
         Same offline identity as a headless join (see _headless_user_id),
         just without /join_local_server, so the game falls through to the
@@ -1561,23 +1300,6 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         username = self.v_username.get().strip()
         platform = self.v_platform.get().strip()
         platform = PLATFORM_DISPLAY_TO_BACKEND.get(platform, platform)
-
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Not Found",
-                "Could not find the game.\nPlease browse to 'A Township Tale.exe'.", parent=self)
-            return
-        if not username:
-            messagebox.showerror("Missing name",
-                "Please enter your name before launching the menu.", parent=self)
-            return
-        if len(username) > USERNAME_MAX_LEN:
-            messagebox.showerror("Name Too Long",
-                f"Name can be at most {USERNAME_MAX_LEN} characters.", parent=self)
-            return
-        if not _is_valid_username(username):
-            messagebox.showerror("Invalid Name",
-                "Name can only contain letters, numbers, spaces, hyphens, and underscores.", parent=self)
-            return
 
         self._save()
 
@@ -1595,12 +1317,14 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             args.append("/debug_helper")
 
         _delete_last_rejection_file()
+        self.launch.stage("Starting the game")
         self._print(f"Launching main menu on {platform or 'default'}...", "warn")
         proc = self.spawn_game("menu", args, label="Main menu", what="Menu")
         if proc:
             # A join from the menu (TavernEssentials' board) can be refused over mods.
             threading.Thread(target=self._watch_for_rejection,
                              args=(proc, None, None), daemon=True).start()
+            self.launch.started()
 
     def spawn_game(self, kind, argv, host=None, port=None, label=None, what="Game"):
         """Starts the game from argv (argv[0] is the exe) and returns the
@@ -1616,6 +1340,8 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         run_launch_hooks("before", ctx, self._print)
         if ctx.cancelled:
             self._print(f"Launch stopped: {ctx.cancelled}", "warn")
+            if self.launch.busy:      # not for a game an addon starts by itself
+                self.launch.stop(ctx.cancelled)
             return None
         try:
             # Whether MelonLoader's own console window shows up is controlled
@@ -1626,6 +1352,8 @@ class ClientLauncher(LauncherCommon, tk.Tk):
                                         **self._popen_console_kwargs())
         except Exception as e:
             self._print(f"{'Launch' if what == 'Game' else what + ' launch'} failed: {e}", "err")
+            if self.launch.busy:
+                self.launch.fail(str(e))
             return None
         self._game_procs.append(ctx.proc)
         self._print(f"{what} running (PID {ctx.proc.pid})", "ok")

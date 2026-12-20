@@ -1,6 +1,6 @@
 """
-The Setup window -- Patch, then MelonLoader, then TavernLib, in that fixed
-order. Identical between both apps, so it lives here once.
+Setup -- Patch, then MelonLoader, then TavernLib, in that fixed order. The
+steps are the same in both apps, so they live here once.
 """
 import os
 import tkinter as tk
@@ -27,20 +27,21 @@ _ARCH_UNKNOWN = ("Couldn't determine whether the game is 32- or 64-bit from "
                  "the selected .exe. Try re-browsing to it on the main screen.")
 
 
-class SetupWindow(tk.Toplevel):
-    """on_status_change(states) follows every check and on_installed() every
-    write, reaching the owner even after this window closes. install_melonloader
-    starts the pinned MelonLoader's install once the first check finds it needed."""
+class SetupSteps:
+    """What Setup does, whatever it looks like: SetupWindow below is the
+    server launcher's, and the client has its own page.
 
-    def __init__(self, parent, exe_path, on_status_change=None,
-                 on_installed=None, is_game_running=None, install_melonloader=False):
-        super().__init__(parent)
-        _start_hidden(self)
-        self.title("Setup")
-        self.configure(bg=BG)
-        self.geometry("520x480")
-        self.resizable(False, False)
-        _set_window_icon(self)
+    The widget it's mixed into calls _start_steps first, then makes _auto_btn,
+    _patch_btn, _ml_btn, _tl_btn, _manual_btn and the _status variable, and
+    calls _refresh_states. Each row button carries its note as _notevar. It
+    also supplies _set_note(btn, note, state), which shows a row's state, and
+    _show_manual_bar(show)."""
+
+    def _start_steps(self, exe_path, on_status_change=None, on_installed=None,
+                     is_game_running=None, install_melonloader=False):
+        """on_status_change(states) follows every check and on_installed() every
+        write, reaching the owner even after this closes. install_melonloader
+        starts the pinned MelonLoader's install once the first check finds it needed."""
         self._exe = exe_path
         self._game_dir = os.path.dirname(exe_path)
         self._busy = False
@@ -49,94 +50,25 @@ class SetupWindow(tk.Toplevel):
         self._on_installed = on_installed
         self._is_game_running = is_game_running
         self._install_ml_when_checked = install_melonloader
-        self._build()
-        self.update_idletasks()
-        self.geometry(f"520x{self.winfo_reqheight()}")
-        _finish_dark_window(self)
-
-    def _build(self):
-        h = _window_header(self, "🛠  Setup")
-        self._auto_btn = _btn(h, "⚡ Automatic Setup", self._on_automatic_setup,
-                              style="primary", font=("Segoe UI",9,"bold"), pady=6, padx=12)
-        self._auto_btn.pack(side="right", padx=12)
-
-        tk.Label(self,
-            text="These set up modding for A Township Tale on this machine, in "
-                 "order: Patch, then MelonLoader, then TavernLib. Each is "
-                 "downloaded fresh from its official GitHub release; if a "
-                 "download keeps failing (some networks/antivirus block it), "
-                 "you'll get step-by-step instructions to do it in your browser "
-                 "instead.",
-            bg=BG, fg=MUTED, font=("Segoe UI",9), wraplength=470, justify="left"
-        ).pack(anchor="w", padx=20, pady=(10,8))
-
-        _section_label(self, "IN ORDER")
-        self._patch_btn = self._mod_row(
-            "Patch", "Enables hosting and connecting to custom servers.",
-            self._on_patch_click)
-        self._ml_btn = self._mod_row(
-            "MelonLoader", "Universal Mod Loader for Unity Games.",
-            self._on_melonloader_click)
-        self._tl_btn = self._mod_row(
-            "TavernLib", "MelonLoader plugin to keep the game alive.",
-            self._on_tavernlib_click)
-
-        self._status = tk.StringVar(value="")
-        tk.Label(self, textvariable=self._status, bg=BG, fg=CYAN,
-                 font=("Segoe UI",9), wraplength=470, justify="left"
-        ).pack(anchor="w", padx=20, pady=(10,10))
-
-        # Only shown once the automatic path has actually failed.
-        self._manual_bar = tk.Frame(self, bg=BG)
-        self._manual_btn = _btn(self._manual_bar, "📄 Manual Install…",
-                                self._open_manual, font=("Segoe UI",9), pady=6, padx=12)
-        self._manual_btn.pack(side="left")
         self._manual_for = None
-
-        self._refresh_states()
-
-    def _mod_row(self, title, subtitle, on_click):
-        row = tk.Frame(self, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
-        row.pack(fill="x", padx=20, pady=4)
-        dotvar = tk.StringVar(value="○")
-        dot = tk.Label(row, textvariable=dotvar, bg=SURF, fg=MUTED, font=("Segoe UI",13))
-        dot.pack(side="left", padx=(14,10), pady=10)
-        tf = tk.Frame(row, bg=SURF)
-        tf.pack(side="left", fill="both", expand=True, pady=8)
-        tk.Label(tf, text=title, bg=SURF, fg=PARCH, font=("Georgia",10,"bold")).pack(anchor="w")
-        tk.Label(tf, text=subtitle, bg=SURF, fg=MUTED, font=("Segoe UI",8),
-                 wraplength=280, justify="left").pack(anchor="w")
-        notevar = tk.StringVar(value="")
-        note = tk.Label(tf, textvariable=notevar, bg=SURF, fg=MUTED, font=("Segoe UI",8),
-                        wraplength=280, justify="left")
-        note.pack(anchor="w")
-        btn = _btn(row, "…", on_click, font=("Segoe UI",9), pady=6, padx=12, width=11)
-        btn.pack(side="right", padx=12)
-        btn._dotvar = dotvar
-        btn._dotlabel = dot
-        btn._notevar = notevar
-        btn._notelabel = note
-        return btn
 
     # ── Status ───────────────────────────────────────────────────────────────
 
-    _STATE_STYLE = {
-        "missing":    ("○", MUTED, "⬇ Install"),
-        "outdated":   ("⚠", AMBER, "⟳ Update"),
-        "damaged":    ("✕", RED,   "⟳ Repair"),
-        "unrecorded": ("●", AMBER, "⟳ Reinstall"),
-        "unknown":    ("●", MUTED, "⟳ Reinstall"),
-        "current":    ("●", GREEN, "⟳ Reinstall"),
-    }
+    # Per state: what the row's note says, and the caption of its button.
     _STATE_NOTE = {
-        "missing":    ("Not installed yet.", MUTED),
-        "outdated":   ("Update available — a newer version is published.", AMBER),
-        "damaged":    ("Installed file doesn't match what was installed — repair it.", RED),
-        "unrecorded": ("Installed, but its install record is incomplete — "
-                       "reinstall (or run Automatic Setup) to enable update checks.", AMBER),
-        "unknown":    ("Installed — couldn't check for updates.", MUTED),
-        "current":    ("Up to date.", MUTED),
+        "missing":    "Not installed yet.",
+        "outdated":   "Update available — a newer version is published.",
+        "damaged":    "Installed file doesn't match what was installed — repair it.",
+        "unrecorded": "Installed, but its install record is incomplete — "
+                      "reinstall (or run Automatic Setup) to enable update checks.",
+        "unknown":    "Installed — couldn't check for updates.",
+        "current":    "Up to date.",
     }
+    _CAPTIONS = {
+        "missing": "Install", "outdated": "Update", "damaged": "Repair",
+        "unrecorded": "Reinstall", "unknown": "Reinstall", "current": "Reinstall",
+    }
+    _MANUAL_CAPTION = "Install {} manually…"
 
     # Install-record keys per row: (release tag, install source).
     _META_KEYS = {"patch": ("patch_tag", "patch_source"),
@@ -197,25 +129,20 @@ class SetupWindow(tk.Toplevel):
         if state == "outdated":
             found = (f"MelonLoader {format_version(version)} is installed"
                      if version else "A different MelonLoader is installed")
-            btn._notevar.set(f"{found}, but mods need {MELONLOADER_PINNED_NAME}.")
-            btn._notelabel.config(fg=AMBER)
-            btn.config(text="⬇ Install")
+            self._set_note(btn, f"{found}, but mods need {MELONLOADER_PINNED_NAME}.", state)
+            btn.config(text=self._CAPTIONS["missing"])
         elif state == "current":
             shown = f"{MELONLOADER_PINNED_TAG} · offline copy" if offline else MELONLOADER_PINNED_TAG
-            btn._notevar.set(f"The pinned version, which mods need.  ({shown})")
+            self._set_note(btn, f"The pinned version, which mods need.  ({shown})", state)
 
     def _apply_row_state(self, btn, state, tag=None, offline=False):
-        dot, color, text = self._STATE_STYLE[state]
-        btn._dotvar.set(dot)
-        btn._dotlabel.config(fg=color)
-        btn.config(text=text)
-        note, note_color = self._STATE_NOTE[state]
+        btn.config(text=self._CAPTIONS[state])
+        note = self._STATE_NOTE[state]
         # A "bundled:<hash>" marker names no release.
         if tag and not tag.startswith("bundled:") and state != "missing":
             shown = f"{tag} · offline copy" if offline else tag
-            note = f"{note}  ({shown})" if note else f"({shown})"
-        btn._notevar.set(note)
-        btn._notelabel.config(fg=note_color)
+            note = f"{note}  ({shown})"
+        self._set_note(btn, note, state)
 
     def _lock_row(self, btn, state, prior_state, prior_name):
         """A fresh install can't skip ahead, but an installed step can always
@@ -343,18 +270,12 @@ class SetupWindow(tk.Toplevel):
 
     def _show_manual_offer(self, component, reason):
         self._manual_for = (component, reason)
-        self._manual_btn.config(text=f"📄 Install {component} manually…")
-        if not self._manual_bar.winfo_ismapped():
-            self._manual_bar.pack(fill="x", padx=20, pady=(0, 10))
-            self.update_idletasks()
-            self.geometry(f"520x{self.winfo_reqheight()}")
+        self._manual_btn.config(text=self._MANUAL_CAPTION.format(component))
+        self._show_manual_bar(True)
 
     def _hide_manual_offer(self):
         self._manual_for = None
-        if self._manual_bar.winfo_ismapped():
-            self._manual_bar.pack_forget()
-            self.update_idletasks()
-            self.geometry(f"520x{self.winfo_reqheight()}")
+        self._show_manual_bar(False)
 
     def _open_manual(self):
         if not self._manual_for:
@@ -362,3 +283,118 @@ class SetupWindow(tk.Toplevel):
         component, reason = self._manual_for
         ManualInstallWindow(self, self._exe, component, reason=reason,
                             on_recheck=self._refresh_states)
+
+
+class SetupWindow(SetupSteps, tk.Toplevel):
+    """See SetupSteps._start_steps for the arguments."""
+
+    def __init__(self, parent, exe_path, on_status_change=None,
+                 on_installed=None, is_game_running=None, install_melonloader=False):
+        super().__init__(parent)
+        _start_hidden(self)
+        self.title("Setup")
+        self.configure(bg=BG)
+        self.geometry("520x480")
+        self.resizable(False, False)
+        _set_window_icon(self)
+        self._start_steps(exe_path, on_status_change, on_installed, is_game_running,
+                          install_melonloader)
+        self._build()
+        self.update_idletasks()
+        self.geometry(f"520x{self.winfo_reqheight()}")
+        _finish_dark_window(self)
+
+    def _build(self):
+        h = _window_header(self, "🛠  Setup")
+        self._auto_btn = _btn(h, "⚡ Automatic Setup", self._on_automatic_setup,
+                              style="primary", font=("Segoe UI",9,"bold"), pady=6, padx=12)
+        self._auto_btn.pack(side="right", padx=12)
+
+        tk.Label(self,
+            text="These set up modding for A Township Tale on this machine, in "
+                 "order: Patch, then MelonLoader, then TavernLib. Each is "
+                 "downloaded fresh from its official GitHub release; if a "
+                 "download keeps failing (some networks/antivirus block it), "
+                 "you'll get step-by-step instructions to do it in your browser "
+                 "instead.",
+            bg=BG, fg=MUTED, font=("Segoe UI",9), wraplength=470, justify="left"
+        ).pack(anchor="w", padx=20, pady=(10,8))
+
+        _section_label(self, "IN ORDER")
+        self._patch_btn = self._mod_row(
+            "Patch", "Enables hosting and connecting to custom servers.",
+            self._on_patch_click)
+        self._ml_btn = self._mod_row(
+            "MelonLoader", "Universal Mod Loader for Unity Games.",
+            self._on_melonloader_click)
+        self._tl_btn = self._mod_row(
+            "TavernLib", "MelonLoader plugin to keep the game alive.",
+            self._on_tavernlib_click)
+
+        self._status = tk.StringVar(value="")
+        tk.Label(self, textvariable=self._status, bg=BG, fg=CYAN,
+                 font=("Segoe UI",9), wraplength=470, justify="left"
+        ).pack(anchor="w", padx=20, pady=(10,10))
+
+        # Only shown once the automatic path has actually failed.
+        self._manual_bar = tk.Frame(self, bg=BG)
+        self._manual_btn = _btn(self._manual_bar, "📄 Manual Install…",
+                                self._open_manual, font=("Segoe UI",9), pady=6, padx=12)
+        self._manual_btn.pack(side="left")
+
+        self._refresh_states()
+
+    def _mod_row(self, title, subtitle, on_click):
+        row = tk.Frame(self, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
+        row.pack(fill="x", padx=20, pady=4)
+        dotvar = tk.StringVar(value="○")
+        dot = tk.Label(row, textvariable=dotvar, bg=SURF, fg=MUTED, font=("Segoe UI",13))
+        dot.pack(side="left", padx=(14,10), pady=10)
+        tf = tk.Frame(row, bg=SURF)
+        tf.pack(side="left", fill="both", expand=True, pady=8)
+        tk.Label(tf, text=title, bg=SURF, fg=PARCH, font=("Georgia",10,"bold")).pack(anchor="w")
+        tk.Label(tf, text=subtitle, bg=SURF, fg=MUTED, font=("Segoe UI",8),
+                 wraplength=280, justify="left").pack(anchor="w")
+        notevar = tk.StringVar(value="")
+        note = tk.Label(tf, textvariable=notevar, bg=SURF, fg=MUTED, font=("Segoe UI",8),
+                        wraplength=280, justify="left")
+        note.pack(anchor="w")
+        btn = _btn(row, "…", on_click, font=("Segoe UI",9), pady=6, padx=12, width=11)
+        btn.pack(side="right", padx=12)
+        btn._dotvar = dotvar
+        btn._dotlabel = dot
+        btn._notevar = notevar
+        btn._notelabel = note
+        return btn
+
+    _STATE_DOT = {
+        "missing":    ("○", MUTED),
+        "outdated":   ("⚠", AMBER),
+        "damaged":    ("✕", RED),
+        "unrecorded": ("●", AMBER),
+        "unknown":    ("●", MUTED),
+        "current":    ("●", GREEN),
+    }
+
+    _CAPTIONS = {
+        "missing": "⬇ Install", "outdated": "⟳ Update", "damaged": "⟳ Repair",
+        "unrecorded": "⟳ Reinstall", "unknown": "⟳ Reinstall", "current": "⟳ Reinstall",
+    }
+    _MANUAL_CAPTION = "📄 Install {} manually…"
+
+    def _set_note(self, btn, note, state):
+        dot, color = self._STATE_DOT[state]
+        btn._dotvar.set(dot)
+        btn._dotlabel.config(fg=color)
+        btn._notevar.set(note)
+        btn._notelabel.config(fg=MUTED if state == "current" else color)
+
+    def _show_manual_bar(self, show):
+        if show == self._manual_bar.winfo_ismapped():
+            return
+        if show:
+            self._manual_bar.pack(fill="x", padx=20, pady=(0, 10))
+        else:
+            self._manual_bar.pack_forget()
+        self.update_idletasks()
+        self.geometry(f"520x{self.winfo_reqheight()}")
