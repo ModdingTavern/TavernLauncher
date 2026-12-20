@@ -11,16 +11,19 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tavern_shared.bundled import BUNDLED_MANIFEST_NAME, bundled_dir
 from tavern_shared.paths import _sha256_file
 from tavern_shared.mod_install import (
-    MELONLOADER_ZIP_URLS, TAVERNLIB_DOWNLOAD_URL,
-    _download_with_retries, _get_latest_release_tag, _verify_payload_type,
+    MELONLOADER_PINNED_TAG, MELONLOADER_ZIP_URLS, TAVERNLIB_DOWNLOAD_URL,
+    _download_with_retries, _get_latest_release_tag, _require_pinned_archive,
+    _verify_payload_type,
 )
 from tavern_shared.patch import PATCH_DOWNLOAD_URL
 
-# (manifest key, url, filename in Patch/, payload kind, extra manifest fields)
+# (manifest key, url, filename in Patch/, payload kind, extra manifest fields,
+#  pinned tag or None for the latest release)
 TARGETS = [
-    ("melonloader", MELONLOADER_ZIP_URLS["x64"], "MelonLoader.x64.zip", "zip", {"arch": "x64"}),
-    ("tavernlib",   TAVERNLIB_DOWNLOAD_URL,      "TavernLib.dll",        "dll", {}),
-    ("patch",       PATCH_DOWNLOAD_URL,          "themoddingtavern.dll", "dll", {}),
+    ("melonloader", MELONLOADER_ZIP_URLS["x64"], "MelonLoader.x64.zip", "zip", {"arch": "x64"},
+     MELONLOADER_PINNED_TAG),
+    ("tavernlib",   TAVERNLIB_DOWNLOAD_URL,      "TavernLib.dll",        "dll", {}, None),
+    ("patch",       PATCH_DOWNLOAD_URL,          "themoddingtavern.dll", "dll", {}, None),
 ]
 
 
@@ -31,8 +34,8 @@ def refresh():
     os.makedirs(dest_dir, exist_ok=True)
     manifest, staged = {}, []
     try:
-        for component, url, filename, kind, extra in TARGETS:
-            tag = _get_latest_release_tag(url)
+        for component, url, filename, kind, extra, pinned in TARGETS:
+            tag = pinned or _get_latest_release_tag(url)
             if not tag:
                 # usable_payload could never use an untagged payload.
                 raise RuntimeError(f"Couldn't resolve the release tag for {component} from {url}")
@@ -41,6 +44,8 @@ def refresh():
             staged.append((tmp, os.path.join(dest_dir, filename)))
             _download_with_retries(url, tmp, lambda _m: None)
             _verify_payload_type(tmp, url, kind)
+            if component == "melonloader":
+                _require_pinned_archive(tmp)
             manifest[component] = dict(
                 filename=filename, tag=tag, sha256=_sha256_file(tmp),
                 size=os.path.getsize(tmp), **extra)

@@ -20,9 +20,17 @@ from urllib.parse import urlparse
 from tavern_shared.paths import _sha256_file
 from tavern_shared.bundled import bundled_tag, usable_payload
 
+# MelonLoader is pinned, not followed: v0.7.4 broke mods, so Setup installs,
+# checks for and ships exactly this release. To move the pin, change these
+# three, then rebuild so refresh_bundled_payloads re-cuts the shipped copy.
+MELONLOADER_PINNED_TAG = "v0.7.3"
+MELONLOADER_PINNED_VERSION = (0, 7, 3)
+MELONLOADER_PINNED_NAME = "MelonLoader v0.7.3 Open-Beta"
+
+MELONLOADER_RELEASE_PAGE = f"https://github.com/LavaGang/MelonLoader/releases/tag/{MELONLOADER_PINNED_TAG}"
 MELONLOADER_ZIP_URLS = {
-    "x64": "https://github.com/LavaGang/MelonLoader/releases/latest/download/MelonLoader.x64.zip",
-    "x86": "https://github.com/LavaGang/MelonLoader/releases/latest/download/MelonLoader.x86.zip",
+    arch: f"https://github.com/LavaGang/MelonLoader/releases/download/{MELONLOADER_PINNED_TAG}/MelonLoader.{arch}.zip"
+    for arch in ("x64", "x86")
 }
 
 
@@ -118,8 +126,62 @@ def _get_latest_release_tag(url):
         return None
 
 
+def _pe_file_version(data):
+    """A PE file's FileVersion as (major, minor, build), read from its
+    VS_FIXEDFILEINFO, or None."""
+    sig = struct.pack("<I", 0xFEEF04BD)
+    i = data.find(sig)
+    while i != -1 and i + 16 <= len(data):
+        struc_version, ms, ls = struct.unpack_from("<III", data, i + 4)
+        if struc_version == 0x00010000:
+            return (ms >> 16, ms & 0xFFFF, ls >> 16)
+        i = data.find(sig, i + 1)
+    return None
+
+
+# The proxy the game loads, and the core a Mono game runs: both must be the pin.
+_MELONLOADER_VERSIONED_FILES = ("version.dll", os.path.join("MelonLoader", "net35", "MelonLoader.dll"))
+
+
+def melonloader_installed_version(game_dir):
+    """The installed MelonLoader's version as (major, minor, build): the first
+    of its files that isn't the pinned version, else the pin. None when
+    neither file can be read."""
+    found = []
+    for rel in _MELONLOADER_VERSIONED_FILES:
+        try:
+            with open(os.path.join(game_dir, rel), "rb") as f:
+                version = _pe_file_version(f.read())
+        except OSError:
+            continue
+        if version is not None:
+            found.append(version)
+    return next((v for v in found if v != MELONLOADER_PINNED_VERSION), found[0] if found else None)
+
+
+def format_version(version):
+    return "v" + ".".join(str(n) for n in version) if version else "an unknown version"
+
+
+def _require_pinned_archive(zip_path):
+    """Raises DownloadError unless the archive is the pinned MelonLoader, so a
+    wrong release is refused before anything is extracted."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            versions = [_pe_file_version(zf.read(name.replace(os.sep, "/")))
+                        for name in _MELONLOADER_VERSIONED_FILES]
+    except (zipfile.BadZipFile, KeyError, OSError) as e:
+        raise DownloadError(f"The MelonLoader archive isn't a complete {MELONLOADER_PINNED_NAME} ({e}).")
+    wrong = [v for v in versions if v != MELONLOADER_PINNED_VERSION]
+    if wrong:
+        raise DownloadError(
+            f"The MelonLoader archive is {format_version(wrong[0])}, not "
+            f"{MELONLOADER_PINNED_NAME}; it wasn't installed.")
+
+
 def _get_melonloader_latest_tag():
-    return _get_latest_release_tag(MELONLOADER_ZIP_URLS["x64"])
+    """The release Setup installs and checks for: the pin, not GitHub's latest."""
+    return MELONLOADER_PINNED_TAG
 
 
 def _fetch_remote_fingerprint(url, timeout=10):
@@ -468,57 +530,137 @@ def _blocked_write_message(what, examples):
                         _TIP_ADMIN, "Use Manual Install to place the files yourself"))
 
 
+# What an installed MelonLoader is made of, as its release zip lays it out.
+_MELONLOADER_PARTS = ("MelonLoader", "version.dll")
+
+
+def _set_aside_melonloader(game_dir, version):
+    """Moves another version's MelonLoader out of the game folder whole, so
+    none of its files are left mixed in with the pinned release's. Raises,
+    with everything put back, if the game or a server is holding it."""
+    base = os.path.join(game_dir, f"MelonLoader.{format_version(version)}.old")
+    aside, n = base, 2
+    while os.path.exists(aside):
+        aside, n = f"{base}{n}", n + 1
+    os.makedirs(aside)
+    moved = []
+    try:
+        for name in _MELONLOADER_PARTS:
+            if os.path.exists(os.path.join(game_dir, name)):
+                os.replace(os.path.join(game_dir, name), os.path.join(aside, name))
+                moved.append(name)
+    except OSError as e:
+        for name in moved:
+            os.replace(os.path.join(aside, name), os.path.join(game_dir, name))
+        shutil.rmtree(aside, ignore_errors=True)
+        raise RuntimeError(
+            f"MelonLoader {format_version(version)} is in use ({e}). Close the game "
+            "or server running from this folder, then try again.")
+    return aside
+
+
+def _restore_melonloader(game_dir, aside):
+    """Puts a set-aside MelonLoader back after a failed install."""
+    for name in _MELONLOADER_PARTS:
+        src, dest = os.path.join(aside, name), os.path.join(game_dir, name)
+        if not os.path.exists(src):
+            continue
+        try:
+            if os.path.isdir(dest):
+                shutil.rmtree(dest)
+            elif os.path.exists(dest):
+                os.remove(dest)
+            os.replace(src, dest)
+        except OSError:
+            pass
+    shutil.rmtree(aside, ignore_errors=True)
+
+
+def _drop_aside_melonloader(game_dir, aside, version):
+    """Deletes a replaced MelonLoader, keeping its logs: they're the record
+    of what that version did."""
+    old, logs = os.path.join(aside, "MelonLoader"), os.path.join(game_dir, "MelonLoader", "Logs")
+    try:
+        if os.path.isdir(os.path.join(old, "Logs")) and not os.path.exists(logs):
+            os.replace(os.path.join(old, "Logs"), logs)
+        if os.path.isfile(os.path.join(old, "Latest.log")):
+            os.makedirs(logs, exist_ok=True)
+            os.replace(os.path.join(old, "Latest.log"),
+                       os.path.join(logs, f"Latest-{format_version(version)}.log"))
+    except OSError:
+        pass
+    shutil.rmtree(aside, ignore_errors=True)
+
+
 def _install_melonloader(game_dir, arch, on_progress):
-    """The latest release, else the shipped copy when usable_payload allows.
-    Recorded only after the extracted files pass their CRC check."""
+    """Installs the pinned release (MELONLOADER_PINNED_TAG), else the shipped
+    copy of it. Another installed version is set aside first and only deleted
+    once the pinned one is in and verified. Recorded only after the extracted
+    files pass their CRC check."""
     url = MELONLOADER_ZIP_URLS.get(arch)
     if not url:
         raise RuntimeError(f"Unsupported or unrecognized game architecture ({arch}).")
 
-    tag = None
-    try: tag = _get_melonloader_latest_tag()
-    except Exception: pass
+    installed = melonloader_installed_version(game_dir) if _melonloader_installed(game_dir) else None
+    other_version = installed is not None and installed != MELONLOADER_PINNED_VERSION
 
     tmp_zip = os.path.join(tempfile.gettempdir(), "tavern_melonloader_dl.zip")
+    aside = None
     try:
         try:
             _download_with_retries(url, tmp_zip, on_progress)
             # Before the zip-open retries, so a substituted page fails as such.
             _verify_payload_type(tmp_zip, url, "zip")
+            _require_pinned_archive(tmp_zip)
             source_zip, from_bundle = tmp_zip, False
         except DownloadError:
-            # Only the x64 archive is shipped.
+            # Only the x64 archive is shipped. The shipped copy is the pin, so it
+            # also replaces another version, which usable_payload alone wouldn't.
+            broken = other_version or _melonloader_local_state(game_dir)[1] is not None
             source_zip = usable_payload(
-                "melonloader", _melonloader_local_state(game_dir)[1] is not None,
+                "melonloader", broken,
                 _load_mod_meta(game_dir).get("melonloader_tag")) if arch == "x64" else None
             if not source_zip:
                 raise
+            _require_pinned_archive(source_zip)
             from_bundle = True
-            tag = bundled_tag("melonloader")
-            on_progress(f"Couldn't reach GitHub — installing the {tag} copy shipped with this launcher…")
-        on_progress("Extracting MelonLoader…")
-        with _open_zip_with_retry(source_zip) as zf:
-            zf.extractall(game_dir)
-            on_progress("Verifying extracted files…")
-            bad = _verify_extracted(zf, game_dir)
+            on_progress(f"Couldn't get {MELONLOADER_PINNED_TAG} from GitHub — installing the "
+                        "copy shipped with this launcher…")
+        if other_version:
+            on_progress(f"Replacing MelonLoader {format_version(installed)} with "
+                        f"{MELONLOADER_PINNED_NAME}…")
+            aside = _set_aside_melonloader(game_dir, installed)
+        try:
+            on_progress("Extracting MelonLoader…")
+            with _open_zip_with_retry(source_zip) as zf:
+                zf.extractall(game_dir)
+                on_progress("Verifying extracted files…")
+                bad = _verify_extracted(zf, game_dir)
+
+            if bad:
+                shown = ", ".join(bad[:3]) + (f", and {len(bad)-3} more" if len(bad) > 3 else "")
+                raise RuntimeError(_blocked_write_message(
+                    "MelonLoader", f"{len(bad)} file(s) wrong or missing: {shown}"))
+            if not _melonloader_installed(game_dir):
+                raise RuntimeError(_blocked_write_message(
+                    "MelonLoader", "the expected files aren't in the game folder"))
+            now = melonloader_installed_version(game_dir)
+            if now != MELONLOADER_PINNED_VERSION:
+                raise RuntimeError(_blocked_write_message(
+                    "MelonLoader", f"the game folder still has {format_version(now)}"))
+        except BaseException:
+            if aside:
+                _restore_melonloader(game_dir, aside)
+            raise
     finally:
         # Never source_zip: on the fallback path it's the shipped copy.
         try: os.remove(tmp_zip)
         except Exception: pass
 
-    if bad:
-        shown = ", ".join(bad[:3]) + (f", and {len(bad)-3} more" if len(bad) > 3 else "")
-        raise RuntimeError(_blocked_write_message(
-            "MelonLoader", f"{len(bad)} file(s) wrong or missing: {shown}"))
-    if not _melonloader_installed(game_dir):
-        raise RuntimeError(_blocked_write_message(
-            "MelonLoader", "the expected files aren't in the game folder"))
+    if aside:
+        _drop_aside_melonloader(game_dir, aside, installed)
 
-    changes, drop = {}, []
-    if tag:
-        changes["melonloader_tag"] = tag
-    else:
-        drop.append("melonloader_tag")
+    changes, drop = {"melonloader_tag": MELONLOADER_PINNED_TAG}, []
     # A shipped copy is recorded under its real tag: for MelonLoader the tag is
     # the update check, and a shipped copy of the current release is current.
     _record_source(changes, drop, "melonloader", from_bundle)
@@ -643,8 +785,27 @@ def _tavernlib_local_state(game_dir):
 
 
 def _melonloader_status(game_dir):
+    """Against the pin, never GitHub's latest, so no network: 'outdated' means
+    a version other than MELONLOADER_PINNED_TAG, older or newer. What the
+    files say wins over the install record."""
     meta, state = _melonloader_local_state(game_dir)
-    return state or _remote_state(_get_melonloader_latest_tag, meta["melonloader_tag"])
+    if state == "missing":
+        return state
+    installed = melonloader_installed_version(game_dir)
+    if installed is not None and installed != MELONLOADER_PINNED_VERSION:
+        return "outdated"
+    # Unreadable files: the record's tag is the only evidence of the version.
+    if installed is None and meta.get("melonloader_tag") not in (None, MELONLOADER_PINNED_TAG):
+        return "outdated"
+    return state or "current"
+
+
+def melonloader_pin_mismatch(game_dir):
+    """The installed MelonLoader's version when it isn't the pin, else None."""
+    if not _melonloader_installed(game_dir):
+        return None
+    installed = melonloader_installed_version(game_dir)
+    return installed if installed is not None and installed != MELONLOADER_PINNED_VERSION else None
 
 
 def _tavernlib_status(game_dir):

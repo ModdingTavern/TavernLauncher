@@ -17,9 +17,10 @@ from tavern_shared.window_chrome import _start_hidden, _finish_dark_window, _set
 from tavern_shared.manual_install import ManualInstallWindow
 from tavern_shared.patch import _patch_status, apply_patch
 from tavern_shared.mod_install import (
-    AUTO_SETUP_STATES, DownloadError, _detect_exe_arch, _install_melonloader,
-    _install_tavernlib, _load_mod_meta, _melonloader_installed,
-    _melonloader_status, _tavernlib_status,
+    AUTO_SETUP_STATES, DownloadError, MELONLOADER_PINNED_NAME, MELONLOADER_PINNED_TAG,
+    _detect_exe_arch, _install_melonloader, _install_tavernlib, _load_mod_meta,
+    _melonloader_installed, _melonloader_status, _tavernlib_status, format_version,
+    melonloader_installed_version,
 )
 
 _ARCH_UNKNOWN = ("Couldn't determine whether the game is 32- or 64-bit from "
@@ -28,10 +29,11 @@ _ARCH_UNKNOWN = ("Couldn't determine whether the game is 32- or 64-bit from "
 
 class SetupWindow(tk.Toplevel):
     """on_status_change(states) follows every check and on_installed() every
-    write, reaching the owner even after this window closes."""
+    write, reaching the owner even after this window closes. install_melonloader
+    starts the pinned MelonLoader's install once the first check finds it needed."""
 
     def __init__(self, parent, exe_path, on_status_change=None,
-                 on_installed=None, is_game_running=None):
+                 on_installed=None, is_game_running=None, install_melonloader=False):
         super().__init__(parent)
         _start_hidden(self)
         self.title("Setup")
@@ -46,6 +48,7 @@ class SetupWindow(tk.Toplevel):
         self._on_status_change = on_status_change
         self._on_installed = on_installed
         self._is_game_running = is_game_running
+        self._install_ml_when_checked = install_melonloader
         self._build()
         self.update_idletasks()
         self.geometry(f"520x{self.winfo_reqheight()}")
@@ -155,21 +158,51 @@ class SetupWindow(tk.Toplevel):
                 states = {k: f.result() for k, f in futures.items()}
             if notify:
                 post(owner, notify, dict(states))
-            return states, _load_mod_meta(game_dir)
+            return states, _load_mod_meta(game_dir), melonloader_installed_version(game_dir)
         run_bg(self, check,
                on_ok=lambda r: self._apply_states(*r, keep_status=keep_status),
                on_err=lambda e: self._status.set(f"Couldn't check what's installed: {e}"))
 
-    def _apply_states(self, states, meta, keep_status=None):
+    def _apply_states(self, states, meta, ml_version=None, keep_status=None):
         self._states = states
         for key, btn in (("patch", self._patch_btn), ("ml", self._ml_btn),
                          ("tl", self._tl_btn)):
             tag_key, source_key = self._META_KEYS[key]
             self._apply_row_state(btn, states[key], meta.get(tag_key),
                                   meta.get(source_key) == "bundled")
+        self._apply_melonloader_pin(states["ml"], ml_version,
+                                    meta.get("melonloader_source") == "bundled")
         self._lock_row(self._ml_btn, states["ml"], states["patch"], "Patch")
         self._lock_row(self._tl_btn, states["tl"], states["ml"], "MelonLoader")
         self._status.set("" if keep_status is None else keep_status)
+        if self._install_ml_when_checked:
+            self._install_ml_when_checked = False
+            locked = states["ml"] == "missing" and states["patch"] == "missing"
+            if states["ml"] in AUTO_SETUP_STATES and not locked and not self._busy:
+                self.after(0, self._on_melonloader_click)
+
+    def install_melonloader_when_checked(self):
+        """For a request from elsewhere (the Mod Manager) while this window is
+        open: re-checks, then installs the pinned MelonLoader if still needed."""
+        self.lift()
+        if self._busy:
+            return
+        self._install_ml_when_checked = True
+        self._refresh_states()
+
+    def _apply_melonloader_pin(self, state, version, offline):
+        """MelonLoader is checked against its pin, so its row says which
+        version it wants, and what's there instead."""
+        btn = self._ml_btn
+        if state == "outdated":
+            found = (f"MelonLoader {format_version(version)} is installed"
+                     if version else "A different MelonLoader is installed")
+            btn._notevar.set(f"{found}, but mods need {MELONLOADER_PINNED_NAME}.")
+            btn._notelabel.config(fg=AMBER)
+            btn.config(text="⬇ Install")
+        elif state == "current":
+            shown = f"{MELONLOADER_PINNED_TAG} · offline copy" if offline else MELONLOADER_PINNED_TAG
+            btn._notevar.set(f"The pinned version, which mods need.  ({shown})")
 
     def _apply_row_state(self, btn, state, tag=None, offline=False):
         dot, color, text = self._STATE_STYLE[state]
@@ -243,7 +276,7 @@ class SetupWindow(tk.Toplevel):
         game_dir = self._game_dir
         def work(progress):
             _install_melonloader(game_dir, arch, progress)
-            return "MelonLoader installed.", True
+            return f"{MELONLOADER_PINNED_NAME} installed.", True
         self._run_install(f"Detected {arch} game — starting install…", work,
                           "Install failed", ["MelonLoader"])
 

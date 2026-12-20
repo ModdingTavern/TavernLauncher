@@ -187,6 +187,7 @@ Do not share this token lightly as it will essentially make someone admin over y
 
 Installs Patch, MelonLoader and TavernLib, in that order. "Automatic Setup" does all three, or you can install, update or repair each row yourself.
 The button flashes while one of them is missing, outdated or damaged.
+MelonLoader is pinned to v0.7.3 Open-Beta, the version mods need: any other version counts as outdated, and the launcher offers to replace it when it starts.
 If a download keeps failing, Setup uses the copy in the "Patch" folder when it can, and offers step-by-step instructions to install it by hand.
 
 ### Mod Manager button

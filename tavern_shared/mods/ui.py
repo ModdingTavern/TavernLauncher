@@ -10,7 +10,10 @@ from tkinter import filedialog, messagebox, simpledialog
 
 from tavern_shared.bg import post, run_bg
 from tavern_shared.game_guard import confirm_while_game_running
-from tavern_shared.mod_install import _melonloader_installed, _tavernlib_installed
+from tavern_shared.mod_install import (
+    MELONLOADER_PINNED_NAME, MELONLOADER_PINNED_TAG, _melonloader_installed, _tavernlib_installed,
+    format_version, melonloader_pin_mismatch,
+)
 from tavern_shared.theme import (
     AMBER, AMBERDIM, BG, BORDER, CYAN, GREEN, MUTED, PARCH, RED, SURF, _btn,
     _mk_tree, _scroll_stack, _window_header,
@@ -120,12 +123,13 @@ class ModListWindow(_Dialog):
     _apply_states, _read_installed and _apply_installed."""
 
     def __init__(self, parent, title, size, minsize, game_dir, target, on_change,
-                 is_game_running, server_scene):
+                 is_game_running, server_scene, open_setup=None):
         self._game_dir = game_dir
         self._target = target
         self._on_change = on_change
         self._is_game_running = is_game_running     # see game_guard
         self._server_scene = server_scene           # server only: () -> its scene
+        self._open_setup = open_setup               # () -> Setup, installing the pinned MelonLoader
         self._index = []
         self._installed_recs = []   # install records, enabled or not
         self._rows = {}
@@ -202,21 +206,45 @@ class ModListWindow(_Dialog):
         if self._on_change:
             self._on_change()
 
+    def _loader_ready(self, subject):
+        """Before anything that installs mods: MelonLoader and TavernLib are
+        there, and a MelonLoader other than the pin is offered the pinned one
+        (declining goes ahead anyway)."""
+        Subject = subject[:1].upper() + subject[1:]
+        if not _melonloader_installed(self._game_dir):
+            messagebox.showwarning("Install MelonLoader first",
+                f"{Subject} needs MelonLoader. Install it from the Setup window "
+                "first.", parent=self)
+            return False
+        wrong = melonloader_pin_mismatch(self._game_dir)
+        if wrong and messagebox.askyesno("MelonLoader version",
+                f"This game has MelonLoader {format_version(wrong)}, but mods need "
+                f"{MELONLOADER_PINNED_NAME}. On other versions they may not load.\n\n"
+                f"Install {MELONLOADER_PINNED_TAG} now? Choose No to go on with "
+                f"{subject} anyway.", parent=self):
+            if self._open_setup:
+                self._open_setup()
+                self._status.set(f"Installing {MELONLOADER_PINNED_NAME} in Setup. "
+                                 f"Come back to {subject} once it's done.")
+            else:
+                messagebox.showinfo("MelonLoader version",
+                    f"Open Setup and click Install on the MelonLoader row to get "
+                    f"{MELONLOADER_PINNED_NAME}.", parent=self)
+            return False
+        if not _tavernlib_installed(self._game_dir):
+            messagebox.showwarning("Install TavernLib first",
+                f"{Subject} needs TavernLib. Install it from the Setup window "
+                "first.", parent=self)
+            return False
+        return True
+
     def _install(self, mod, version=None):
         """Installs `mod` at `version`, default its highest, asking first about
         dependencies not yet installed (_confirm_install). The game-running
         guard comes last, right before the write it protects."""
         if self._busy:
             return
-        if not _melonloader_installed(self._game_dir):
-            messagebox.showwarning("Install MelonLoader first",
-                f"{mod.name} is a MelonLoader mod. Install MelonLoader from the "
-                "Setup window first.", parent=self)
-            return
-        if not _tavernlib_installed(self._game_dir):
-            messagebox.showwarning("Install TavernLib first",
-                f"{mod.name} needs TavernLib. Install it from the Setup window "
-                "first.", parent=self)
+        if not self._loader_ready(mod.name):
             return
         # Asked, not refused: the operator may be about to change the scene.
         server_scene = self._server_scene() if self._server_scene else None
@@ -348,6 +376,8 @@ class ModListWindow(_Dialog):
         missing = self._missing_for(mod_id)
         if not missing:
             return
+        if not self._loader_ready(name):
+            return
         if not messagebox.askokcancel("Install dependencies",
                 f"{name} needs: {self._missing_text(missing)}.\n\n"
                 f"Install them now? Anything they need comes too.", parent=self):
@@ -430,7 +460,8 @@ class CommunityModsWindow(ModListWindow):
         "unknown":  ("Installed",    MUTED, "Reinstall"),
     }
 
-    def __init__(self, parent, game_dir, target, on_change, is_game_running, server_scene):
+    def __init__(self, parent, game_dir, target, on_change, is_game_running, server_scene,
+                 open_setup=None):
         self._repos = []
         self._visible_ids = []
         self._card_widgets = {}     # id -> widgets updated in place
@@ -438,7 +469,7 @@ class CommunityModsWindow(ModListWindow):
         self._filter_job = None
         self._sources_win = None
         super().__init__(parent, "Get Mods", "860x580", (760, 440), game_dir,
-                         target, on_change, is_game_running, server_scene)
+                         target, on_change, is_game_running, server_scene, open_setup)
 
     def _build(self):
         h = _window_header(self, "Get Mods")
@@ -870,12 +901,12 @@ class ModManagerWindow(ModListWindow):
     }
 
     def __init__(self, parent, game_dir, target="client_windows", on_change=None,
-                 is_game_running=None, server_scene=None):
+                 is_game_running=None, server_scene=None, open_setup=None):
         self._community_win = None
         self._pinned_ids = set()    # client only: pins are a join-time concept
         self._row_photos = {}
         super().__init__(parent, "Mod Manager", "800x480", (680, 380), game_dir,
-                         target, on_change, is_game_running, server_scene)
+                         target, on_change, is_game_running, server_scene, open_setup)
 
     def _build(self):
         h = _window_header(self, "Mod Manager")
@@ -1334,7 +1365,7 @@ class ModManagerWindow(ModListWindow):
             self._community_win.lift(); return
         self._community_win = CommunityModsWindow(
             self, self._game_dir, self._target, self._community_changed,
-            self._is_game_running, self._server_scene)
+            self._is_game_running, self._server_scene, self._open_setup)
 
     def _community_changed(self):
         # Its installs dropped their own verify memo, so no forced reload.
@@ -1370,6 +1401,8 @@ class ModManagerWindow(ModListWindow):
 
     def _on_import_modlist(self):
         if self._busy:
+            return
+        if not self._loader_ready("this modlist"):
             return
         path = filedialog.askopenfilename(parent=self, title="Import Modlist",
             filetypes=[("Modlist JSON", "*.json")])

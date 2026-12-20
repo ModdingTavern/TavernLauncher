@@ -10,15 +10,15 @@ from tavern_shared.theme import (
 )
 from tavern_shared.window_chrome import _start_hidden, _finish_dark_window
 from tavern_shared.mod_install import (
-    MELONLOADER_ZIP_URLS, TAVERNLIB_DOWNLOAD_URL, TAVERNLIB_FILENAME,
-    _detect_exe_arch,
+    MELONLOADER_PINNED_NAME, MELONLOADER_PINNED_TAG, MELONLOADER_RELEASE_PAGE,
+    MELONLOADER_ZIP_URLS, TAVERNLIB_DOWNLOAD_URL, TAVERNLIB_FILENAME, _detect_exe_arch,
 )
 from tavern_shared.patch import (
     PATCH_DOWNLOAD_URL, PATCH_SOURCE_FILENAME, PATCH_TARGET_FILENAME,
     PATCH_TARGET_SUBDIR,
 )
 
-MELONLOADER_RELEASES_PAGE = "https://github.com/LavaGang/MelonLoader/releases/latest"
+MELONLOADER_RELEASES_PAGE = MELONLOADER_RELEASE_PAGE
 TAVERNLIB_RELEASES_PAGE   = "https://github.com/ModdingTavern/TavernLib/releases/latest"
 PATCH_RELEASES_PAGE       = "https://github.com/ModdingTavern/TavernDefaults/releases/latest"
 
@@ -38,8 +38,11 @@ def _steps_for(component, game_dir, arch):
         name = f"MelonLoader.{arch}.zip" if arch else "MelonLoader.x64.zip"
         return (name, MELONLOADER_ZIP_URLS.get(arch or "x64"),
                 MELONLOADER_RELEASES_PAGE, game_dir, [
-            f"Download {name} from the release page."
+            f"Download {name} from the {MELONLOADER_PINNED_TAG} release page — this exact "
+            "version, not a newer one: mods need " + MELONLOADER_PINNED_NAME + "."
             + ("" if arch else "  (Pick x64 unless you know the game is 32-bit.)"),
+            "If the game folder already has a MelonLoader folder, delete it (and "
+            "version.dll) first, so no files from another version are left behind.",
             "Open the destination folder below — this is the game folder itself.",
             "Open the .zip and drag everything inside it into that folder.",
             "Extract the zip's *contents* here, not the zip folder itself: "

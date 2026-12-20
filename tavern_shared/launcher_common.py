@@ -5,7 +5,10 @@ from tkinter import messagebox
 
 from tavern_shared.bg import post, run_bg
 from tavern_shared.flashing import start_flashing_button
-from tavern_shared.mod_install import NEEDS_ATTENTION, _mods_need_attention
+from tavern_shared.mod_install import (
+    MELONLOADER_PINNED_NAME, MELONLOADER_PINNED_TAG, NEEDS_ATTENTION, _mods_need_attention,
+    format_version, melonloader_pin_mismatch,
+)
 from tavern_shared.mods.base import load_cfg
 from tavern_shared.mods.install import (
     enabled_clashes, list_installed_mods, mod_status, replaced_by, withdrawn_from,
@@ -120,28 +123,47 @@ class LauncherCommon:
 
         def check():
             post(self, self._alert_probe_done, self._alert_probe(game_dir))
-            need = None
+            need = wrong_ml = None
             if components:
                 try:
                     if states:
                         need = any(s in NEEDS_ATTENTION for s in states.values())
                     else:
                         need = _mods_need_attention(game_dir) or _patch_needs_attention(exe)
+                        wrong_ml = melonloader_pin_mismatch(game_dir)
                 except Exception:
                     need = False
-            return need, count_mods_needing_attention(game_dir, target)
+            return need, count_mods_needing_attention(game_dir, target), wrong_ml
 
         def done(result):
-            need, badge = result
+            need, badge, wrong_ml = result
             if need is not None:
                 self._setup_needs_attention = need
             self._set_mod_manager_badge(badge)
             self._alert_finished()
+            if wrong_ml:
+                self._offer_pinned_melonloader(wrong_ml)
 
         # Via the event loop: Tkinter drops a worker's hand-back if mainloop
         # hasn't started within about a second, and the first is from __init__.
         self.after(0, lambda: run_bg(self, check, on_ok=done,
                                      on_err=lambda e: self._alert_finished()))
+
+    def _offer_pinned_melonloader(self, version):
+        """Asks once per launch to replace a MelonLoader that isn't the pin;
+        declining leaves Setup flashing."""
+        if getattr(self, "_ml_pin_offered", False):
+            return
+        self._ml_pin_offered = True
+        if self._setup_win and self._setup_win.winfo_exists():
+            return
+        if messagebox.askyesno("MelonLoader version",
+                f"This game has MelonLoader {format_version(version)}, but The Modding "
+                f"Tavern's mods need {MELONLOADER_PINNED_NAME}. Other MelonLoader "
+                "versions can stop mods from loading.\n\n"
+                f"Download and install {MELONLOADER_PINNED_TAG} now? Close the game first "
+                "if it's running.", parent=self):
+            self._open_setup(install_melonloader=True)
 
     def _alert_finished(self):
         self._alert_running = False
@@ -158,15 +180,19 @@ class LauncherCommon:
 
     # ── Windows ──────────────────────────────────────────────────────────────
 
-    def _open_setup(self):
+    def _open_setup(self, install_melonloader=False):
         exe = self._require_exe()
         if not exe:
             return
         if self._setup_win and self._setup_win.winfo_exists():
-            self._setup_win.lift(); return
+            self._setup_win.lift()
+            if install_melonloader:
+                self._setup_win.install_melonloader_when_checked()
+            return
         self._setup_win = SetupWindow(
             self, exe, on_status_change=self._refresh_setup_alert,
-            on_installed=self._on_setup_installed, **self._setup_window_kwargs())
+            on_installed=self._on_setup_installed, install_melonloader=install_melonloader,
+            **self._setup_window_kwargs())
 
     def _on_setup_installed(self):
         self._mods_written()
@@ -182,7 +208,9 @@ class LauncherCommon:
             self._mod_manager_win.lift(); return
         self._mod_manager_win = ModManagerWindow(
             self, os.path.dirname(exe), target=self.MOD_TARGET,
-            on_change=self._on_mod_manager_change, **self._mod_manager_kwargs())
+            on_change=self._on_mod_manager_change,
+            open_setup=lambda: self._open_setup(install_melonloader=True),
+            **self._mod_manager_kwargs())
 
     def _on_mod_manager_change(self):
         self._mods_written()

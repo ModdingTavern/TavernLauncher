@@ -33,7 +33,10 @@ try:
 except ImportError:
     pass
 from tavern_shared.log_tailer import GameLogTailer
-from tavern_shared.mod_install import _melonloader_installed, _tavernlib_installed
+from tavern_shared.mod_install import (
+    MELONLOADER_PINNED_NAME, _melonloader_installed, _tavernlib_installed, format_version,
+    melonloader_pin_mismatch,
+)
 from tavern_shared.paths import (
     _delete_last_rejection_file, _last_rejection_path, _record_launcher_path, quick_join_on, set_quick_join,
 )
@@ -992,6 +995,11 @@ class ClientLauncher(LauncherCommon, tk.Tk):
             return "skip", ("Community mods need MelonLoader and TavernLib "
                             "installed before they can load. Install them from "
                             "the Setup window first.")
+        wrong_ml = melonloader_pin_mismatch(game_dir)
+        if wrong_ml:
+            self._print(f"This game has MelonLoader {format_version(wrong_ml)}, but mods need "
+                        f"{MELONLOADER_PINNED_NAME}, so they may not load. Install it from "
+                        f"the Setup window.", "warn")
 
         try:
             adopted = mods.adopt_installed_mods(game_dir, CLIENT_TARGET)
