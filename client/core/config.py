@@ -57,6 +57,9 @@ def _token_file(host, username):
 
 CONFIG_FILE = os.path.join(_tavern_data_dir(), "tavern_launcher.json")
 _migrate_legacy_file(os.path.join(os.path.expanduser("~"), ".tavern_launcher.json"), CONFIG_FILE)
+HISTORY_FILE = os.path.join(_tavern_data_dir(), "launch_history.json")  # last launch, pinned servers
+COLORS_FILE = os.path.join(_tavern_data_dir(), "launcher_colors.json")
+WINDOW_FILE = os.path.join(_tavern_data_dir(), "launcher_window.json")
 _migrate_legacy_tokens()
 
 def _any_token_files_exist():
