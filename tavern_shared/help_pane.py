@@ -84,7 +84,8 @@ def _own_by(window, anchor):
         pass
 
 
-def _render_html(slug):
+def page_html(slug):
+    """A page's content as HTML, without the document or styling around it."""
     title, filename = PAGE_LOOKUP[slug]
     path = os.path.join(HELP_CONTENT_DIR, filename)
     try:
@@ -92,10 +93,13 @@ def _render_html(slug):
             md_text = f.read()
     except OSError:
         md_text = f"# {title}\n\n*This page hasn't been written yet.*"
-    body_html = markdown.markdown(md_text, extensions=["fenced_code", "tables"])
+    return markdown.markdown(md_text, extensions=["fenced_code", "tables"])
+
+
+def _render_html(slug):
     return HTML_TEMPLATE.format(
         bg=BG, surf2=SURF2, border=BORDER, amber=AMBER, amber_dim=AMBERDIM,
-        parch=PARCH, muted=MUTED, content=body_html,
+        parch=PARCH, muted=MUTED, content=page_html(slug),
     )
 
 
