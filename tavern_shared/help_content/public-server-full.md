@@ -51,22 +51,22 @@ To ensure private servers were possible, a few patches and mods are needed to yo
 TavernLauncher has this process built-in to simplify it as much as possible for you.
 If you've already done this by reading the previous guide for joining a server, you don't need to do this again.
 
-Inside of the application, you will notice two buttons are flashing (if not patched already): <br>
-- Patch <br>
-- Mods
+Inside of the application, you will notice the "Setup" button is flashing (if you haven't set up already). <br>
+Click "Setup", then click "Automatic Setup". This installs the following, in order:
 
-First, click "Patch". <br>
-This will prepare your game files for allowing connections towards private servers by modding some code.
-
-Second, click "Mods". <br>
-This will open a mods window that contains the mods required to run the infrastructure of The Modding Tavern.
-Click "Install" on each of the following in order: <br>
-
+- **Patch** — Prepares your game files for connecting to private servers by modding some code.
 - **MelonLoader** — This is the modding platform that will inject all the mods into your game, this is the base requirement for all changes. This is a 3rd party application not managed by us.
 - **TavernLib** — This is the driving power behind The Modding Tavern and contains the needed bridges to restore private servers.
-- **CircuitsVoiceChat** — An optional but highly recommended mod that will allow voice chat inside the game, since the official service was retired.
 
-That's it. If the buttons have stopped flashing you should be on the latest versions of everything that's needed.
+You can also click "Install" on each row yourself, in that order. If a download keeps failing (some networks and antivirus block it),
+the Setup window offers step-by-step instructions to do it in your browser instead.
+
+That's it. If the Setup button has stopped flashing you should be on the latest versions of everything that's needed.
+
+### Optional mods
+
+Install optional mods from "Mod Manager" → "Get Mods".
+Players joining through the client launcher are matched against the mods your server runs. See [Mods](page:mods).
 
 ## Essentials
 
@@ -151,17 +151,22 @@ Configure your internet router to port forward following ports: <br>
 And forward it to the IP you copied above.
 
 Please note that this is a port RANGE! It means port 1757, 1758, 1759, 1760, 1761 AND 1762, not only 1757 + 1762.
-While 1758, 1759 and 1760 aren't used, it's easier to just forward that range to keep it tidier on your router.
+1758 isn't used, and 1760 is optional: it is the server console, where TavernKeeper and the Remote Console connect from outside your network.
+It's easier to just forward that range to keep it tidier on your router.
 If you care about having reduced exposure, make three separate rules: <br>
 - `UDP 1757` <br>
 - `TCP 1761` <br>
 - `TCP 1762`
+
+If the server runs TavernVoice, its voice relay uses `UDP 1759` from that range. With separate rules, add one for it.
+Without it voice still works, but it goes through the game connection and stutters whenever the server does.
 
 ### Firewall Settings
 
 Make sure you have two inbound firewall rules configured for this traffic: <br>
 - `TCP 1761 + TCP 1762` <br>
 - `UDP 1757` <br>
+- `UDP 1759` if you run TavernVoice (or click "Allow" when Windows asks about TavernVoiceRelay.exe) <br>
 
 ## Conclusion
 

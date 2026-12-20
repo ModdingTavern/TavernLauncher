@@ -18,7 +18,6 @@ import threading
 import base64
 import hashlib
 import hmac as _hmac
-import datetime
 
 from server.core.data_store import (
     load_cfg, load_server_settings, _throttle_ok, _record_fail,
@@ -27,9 +26,10 @@ from server.core.data_store import (
     _load_users, _save_users, _users_lock, BASE_USER_ID, UsersSaveError,
     CONSOLE_TOKEN_FILE, USERNAME_MAX_LEN, _is_valid_name,
     MAX_ACCOUNTS_PER_IP, PW_FAIL_LIMIT, _pw_fail_counts,
-    _load_whitelist_requests, _save_whitelist_requests,
+    _add_whitelist_application,
 )
 from tavern_shared.paths import _tavern_data_dir
+from tavern_shared import mods
 
 AUTH_PORT = 1762
 
@@ -47,6 +47,7 @@ def register_auth_handler(predicate, handler):
 
 
 SERVER_SECRET_FILE = os.path.join(_tavern_data_dir(), "server_secret.key")
+CONSOLE_TOKENS_FILE = os.path.join(_tavern_data_dir(), "console_tokens.json")
 
 
 def _load_or_create_server_secret():
@@ -79,7 +80,10 @@ def _load_or_create_server_secret():
 def _b64url(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
-def _jwt(payload, key=None):
+def _b64(b): return base64.b64encode(b).rstrip(b"=").decode()
+
+
+def _jwt(payload, key=None, encode_payload=_b64url):
     """Build a HS256 JWT signed with key (defaults to the server secret).
     Deliberately re-checks the secret file's actual current state on every
     call rather than caching it once — if server_secret.key gets deleted
@@ -90,24 +94,50 @@ def _jwt(payload, key=None):
     if key is None:
         key = _load_or_create_server_secret()
     h = _b64url(b'{"alg":"HS256","typ":"JWT"}')
-    b = _b64url(json.dumps(payload, separators=(",", ":")).encode())
+    b = encode_payload(json.dumps(payload, separators=(",", ":")).encode())
     s = _b64url(_hmac.new(key, f"{h}.{b}".encode(), hashlib.sha256).digest())
     return f"{h}.{b}.{s}"
 
 
+def _owner_generation():
+    """The owner console token's generation, kept by TavernLib in
+    console_tokens.json and raised by `token rotate owner`. 0 when the file
+    is missing (never rotated), None when it can't be read."""
+    try:
+        with open(CONSOLE_TOKENS_FILE, encoding="utf-8-sig") as f:
+            gen = json.load(f).get("owner_generation", 0)
+    except FileNotFoundError:
+        return 0
+    except Exception:
+        return None
+    if isinstance(gen, bool) or not isinstance(gen, int) or gen < 0:
+        return None
+    return gen
+
+
 def build_console_token():
     """
-    Build the console auth token signed with this server's unique secret.
-    Written to console_token.txt — the only credential the WS console accepts.
+    The owner console token, signed with this server's secret: the same text
+    TavernLib writes to console_token.txt. None when console_tokens.json can't
+    be read, since the server refuses any generation but the current one.
+    Generation 0 has no gen claim, so it is the text every earlier version
+    wrote. The payload is standard base64, as TavernLib writes it: the game
+    reads it with Convert.FromBase64String, which refuses base64url's - and _.
     """
-    return _jwt({
+    gen = _owner_generation()
+    if gen is None:
+        return None
+    payload = {
         "UserId": "0", "Username": "Server", "role": "Access",
         "is_verified": "True", "is_member": "True", "server_id": "-1",
         "Policy": ["offline", "play_offline", "server_access_pre_alpha",
                    "game_access_public", "server_owner", "debug_features",
                    "database_admin", "reuse_refresh_tokens"],
-        "exp": 9999999999, "iss": "AltaWebAPI", "aud": "AltaClient"
-    })  # signed with the current server secret — see _jwt()
+    }
+    if gen:
+        payload["gen"] = gen
+    payload.update({"exp": 9999999999, "iss": "AltaWebAPI", "aud": "AltaClient"})
+    return _jwt(payload, encode_payload=_b64)
 
 
 def build_server_tokens():
@@ -126,16 +156,94 @@ def build_server_tokens():
     return a, r, i
 
 
-def _handle_auth(conn, addr, log_fn):
+# Cached per game folder for every ping, as TavernLib's handshake does. The
+# generation stops a snapshot taken before an invalidation being stored after.
+_SNAPSHOT_TTL = 5.0
+_snapshot_lock = threading.Lock()
+_snapshot_cache = {}       # game_dir -> (taken_at, snapshot)
+_snapshot_generation = 0
+
+
+def _mods_snapshot(game_dir):
+    now = time.monotonic()
+    with _snapshot_lock:
+        hit = _snapshot_cache.get(game_dir)
+        if hit and now - hit[0] < _SNAPSHOT_TTL:
+            return hit[1]
+        generation = _snapshot_generation
+    snapshot = mods.handshake_snapshot(game_dir, target="server")
+    with _snapshot_lock:
+        if generation == _snapshot_generation:
+            _snapshot_cache[game_dir] = (now, snapshot)
+    return snapshot
+
+
+def invalidate_mods_snapshot():
+    global _snapshot_generation
+    with _snapshot_lock:
+        _snapshot_generation += 1
+        _snapshot_cache.clear()
+
+
+def _send_framed(conn, obj):
+    """A 4-byte big-endian length, then the JSON body."""
+    body = json.dumps(obj).encode()
+    conn.sendall(len(body).to_bytes(4, "big") + body)
+
+
+_MAX_REQUEST = 65536
+_MAX_MODS, _MAX_MOD_FIELD = 1000, 128
+
+
+def _read_request(conn):
+    """One JSON request, which can span several recvs (set_mods' list).
+    None when the client sent nothing."""
+    data = b""
+    while len(data) < _MAX_REQUEST:
+        chunk = conn.recv(_MAX_REQUEST - len(data))
+        if not chunk:
+            break
+        data += chunk
+        try:
+            return json.loads(data.decode())
+        except ValueError:
+            continue
+    if not data:
+        return None
+    raise ValueError("Invalid or incomplete request.")
+
+
+def _set_mods(req, ip):
+    """Saves the mods the player's game loads, {id: version}, in their users.json
+    entry. TavernLib's join check reads them there: the join token is too small
+    to carry them."""
+    mods = req.get("mods")
+    username = str(req.get("username", "")).strip()
+    token = str(req.get("token", "")).strip()
+    if (not username or not token or not isinstance(mods, dict) or len(mods) > _MAX_MODS
+            or not all(isinstance(v, str) and 0 < len(k) <= _MAX_MOD_FIELD and len(v) <= _MAX_MOD_FIELD
+                       for k, v in mods.items())):
+        return {"status": "error", "message": "Malformed mod list"}
+    with _users_lock:
+        users = _load_users()
+        entry = users.get(username.lower())
+        if not entry or not entry.get("token") or entry["token"] != token:
+            _record_fail(ip)
+            return {"status": "error", "message": "Account not found. Join the server first."}
+        entry["mods"] = dict(sorted(mods.items()))
+        _save_users(users)
+    return {"status": "ok"}
+
+
+def _handle_auth(conn, addr, log_fn, get_game_dir):
     ip = addr[0] if addr else "?"
     try:
         conn.settimeout(5)
         if not _throttle_ok(ip):
             conn.sendall(json.dumps({"status":"error","message":"Too many attempts."}).encode())
             return
-        data = conn.recv(65536)
-        if not data: return
-        req = json.loads(data.decode())
+        req = _read_request(conn)
+        if req is None: return
 
         # ── ping / info probe ──
         if req.get("ping"):
@@ -153,7 +261,28 @@ def _handle_auth(conn, addr, log_fn):
             live_count, live_limit = _read_live_player_status()
             if live_count is not None: resp["player_count"] = live_count
             if live_limit is not None and live_limit > 0: resp["player_limit"] = live_limit
+            game_dir = get_game_dir()
+            if game_dir:
+                try:
+                    mods_hash, mods_count, _, _ = _mods_snapshot(game_dir)
+                    resp["mods_hash"]  = mods_hash
+                    resp["mods_count"] = mods_count
+                except Exception as e:
+                    log_fn(f"mod handshake: couldn't build ping fingerprint ({e})", "warn")
             conn.sendall(json.dumps(resp).encode())
+            return
+
+        # ── full mod list: framed, since it can outgrow a single recv ──
+        if req.get("mods_list"):
+            try:
+                game_dir = get_game_dir()
+                if not game_dir:
+                    raise RuntimeError("this server has no game folder set")
+                _, _, mods_list, untracked = _mods_snapshot(game_dir)
+                _send_framed(conn, {"status": "ok", "mods": mods_list,
+                                    "untracked": untracked})
+            except Exception as e:
+                _send_framed(conn, {"status": "error", "message": str(e)})
             return
 
         # ── support tickets — isolated from the main join flow below, so
@@ -172,24 +301,33 @@ def _handle_auth(conn, addr, log_fn):
         # payload, same reasoning as the TavernLib side. ──
         if req.get("register_whitelist_application"):
             username = str(req.get("username","")).strip()
+            refusal = None
             if not username:
-                conn.sendall(json.dumps({"status":"error","message":"Missing username"}).encode())
+                refusal = "Missing username"
+            elif len(username) > USERNAME_MAX_LEN or not _is_valid_name(username):
+                refusal = "That username can't join this server."
+            elif _is_blacklisted(username, None, ip):
+                refusal = "You are not permitted."
+            elif not load_server_settings().get("whitelist_enabled"):
+                refusal = "This server has no whitelist. You can join without applying."
+            if refusal is None:
+                added, refusal = _add_whitelist_application(username, ip)
+                if refusal:
+                    _record_fail(ip)
+                    log_fn(f"Whitelist application refused: '{username}' from {ip}", "warn")
+                elif added:
+                    log_fn(f"Whitelist application: '{username}' from {ip}", "ok")
+            if refusal:
+                conn.sendall(json.dumps({"status":"error","message":refusal}).encode())
                 return
-            requests = _load_whitelist_requests()
-            already_pending = any(
-                r.get("username","").lower() == username.lower() and r.get("ip") == ip
-                for r in requests
-            )
-            if not already_pending:
-                requests.append({
-                    "username": username, "ip": ip,
-                    "applied_at": datetime.datetime.utcnow().isoformat() + "Z",
-                })
-                _save_whitelist_requests(requests)
             conn.sendall(json.dumps({
                 "status": "whitelist_application_received",
-                "already_pending": already_pending,
+                "already_pending": not added,
             }).encode())
+            return
+
+        if req.get("set_mods"):
+            conn.sendall(json.dumps(_set_mods(req, ip)).encode())
             return
 
         # ── addon dispatch — e.g. custom_models registers handlers for
@@ -279,6 +417,7 @@ def _handle_auth(conn, addr, log_fn):
                     # next with this username, so a lost token can be recovered.
                     entry["token"] = token
                     entry["registered_from"] = ip
+                    entry.pop("mods", None)
                     users[key] = entry
                     _save_users(users)
                     user_id = entry["user_id"]
@@ -291,6 +430,10 @@ def _handle_auth(conn, addr, log_fn):
                     return
                 else:
                     user_id = entry["user_id"]
+                    # This join sends its own list once its mods are installed,
+                    # so the last join's can't stand in for it.
+                    if entry.pop("mods", None) is not None:
+                        _save_users(users)
             else:
                 # Per-IP registration limit — prevent one IP flooding with
                 # accounts. Toggleable in Server Settings, defaults to on.
@@ -334,17 +477,29 @@ def _handle_auth(conn, addr, log_fn):
         except: pass
 
 
-def start_auth_service(log_fn, port=AUTH_PORT):
+def start_auth_service(log_fn, get_game_dir, port=AUTH_PORT):
+    """get_game_dir() is asked per request, so it follows a changed install."""
     def serve():
         try:
             s = socket.socket()
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("0.0.0.0", port)); s.listen(8)
+            # SO_REUSEADDR on Windows let a second launcher bind the same port
+            # without an error; exclusive makes the second one fail instead.
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("0.0.0.0", port))
+            except OSError:
+                log_fn(f"Port {port} is in use: another launcher or server already has it, "
+                       "so players can't log in through this one.", "err")
+                return
+            s.listen(8)
             log_fn(f"Auth service listening on :{port}", "dim")
             while True:
                 conn, addr = s.accept()
                 threading.Thread(target=_handle_auth,
-                                  args=(conn,addr,log_fn), daemon=True).start()
+                                  args=(conn,addr,log_fn,get_game_dir), daemon=True).start()
         except Exception as e:
             log_fn(f"Auth service failed: {e}", "err")
     threading.Thread(target=serve, daemon=True).start()

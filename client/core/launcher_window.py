@@ -1,9 +1,11 @@
 """
 The main Client launcher window -- username/platform/destination fields,
-Mods/Patch buttons, Check/Join Server, and the game log panel. Custom
+Setup/Mod Manager buttons, Check/Join Server, and the game log panel. Custom
 asset syncing is NOT hardcoded here anymore: _do_launch calls
-run_post_auth_hooks() unconditionally, and addons/custom_models/client.py
-is what actually does anything at that point, if it's part of this build.
+run_post_auth_hooks() after every successful handshake (see launch_hooks
+for the local-server rule), and addons/custom_models/client.py is what
+actually does anything at that point, if it's part of this build. Every
+game start goes through spawn_game(), so launch hooks see all of them.
 """
 import os
 import sys
@@ -24,16 +26,26 @@ from tavern_shared.theme import (
 )
 from tavern_shared.window_chrome import _start_hidden, _finish_dark_window, _set_window_icon, _header_crop_box
 from tavern_shared.help_pane import attach_help_tab
+from tavern_shared.screen_fit import ScreenFit
 from tavern_shared.assets import _HEADER_BANNER_IMG
 try:
     from PIL import Image as _PILImage, ImageTk as _PILImageTk, ImageEnhance as _PILImageEnhance
 except ImportError:
     pass
 from tavern_shared.log_tailer import GameLogTailer
-from tavern_shared.mod_install import _melonloader_installed, _mods_need_attention, _tavernessentials_installed
-from tavern_shared.patch import _patch_source_path, _patch_is_applied, apply_patch
-from tavern_shared.mods_window import ModsWindow
+from tavern_shared.mod_install import (
+    MELONLOADER_PINNED_NAME, _melonloader_installed, _tavernlib_installed, format_version,
+    melonloader_pin_mismatch,
+)
+from tavern_shared.paths import (
+    _delete_last_rejection_file, _last_rejection_path, _record_launcher_path, quick_join_on, set_quick_join,
+)
+from tavern_shared.game_guard import any_game_running, confirm_while_game_running
+from tavern_shared import mods
+from tavern_shared.bg import run_bg
+from tavern_shared.launcher_common import LauncherCommon
 from tavern_shared.log_archive import archive_log_now, should_auto_archive
+from client.core.mod_diff_window import ModDiffWindow
 
 from client.core.config import (
     load_cfg, save_cfg, CONFIG_FILE, GAME_LOG_PATH, COMMUNITY_API, DISCORD_URL,
@@ -43,10 +55,12 @@ from client.core.config import (
 )
 from tavern_shared.flashing import start_flashing_button
 from client.core.auth import (
-    AUTH_PORT, authenticate, ping_server, _resolve_ip_for_game, _valid_port,
-    build_tokens, _headless_user_id, register_whitelist_application, ticket_request,
+    AUTH_PORT, authenticate, ping_server, _resolve_ip_for_game, _valid_port, split_host_port,
+    build_tokens, _headless_user_id, register_whitelist_application, send_mods, ticket_request,
+    fetch_server_mods,
 )
-from client.core.launch_hooks import run_post_auth_hooks
+from client.core.launch_hooks import run_post_auth_hooks, run_launch_hooks, LaunchContext
+from tavern_shared.app_ready import run_app_ready
 from client.core.addon_hooks import build_launcher_actions, run_before_launch_hooks
 from client.core.community_browser import CommunityBrowser
 from client.core.server_list_panel import ServerListPanel
@@ -61,7 +75,7 @@ try:
 except ImportError:
     _updater = None
 
-class ClientLauncher(tk.Tk):
+class ClientLauncher(LauncherCommon, tk.Tk):
     def __init__(self):
         super().__init__()
         _start_hidden(self)
@@ -85,45 +99,42 @@ class ClientLauncher(tk.Tk):
             ttk.Style().theme_use("clam")
         self._tailer      = None
         self._server_ok   = False   # True once Check Server succeeds
+        # The last good check's resolved host, as typed, and mods_hash.
         self._checked_host = None
+        self._checked_display = None
+        self._checked_mods_hash = None
         # Tracks whether the currently-filled-in server (from the Community
         # browser) is an official Tavern server or a headless/direct-connect
         # one — controls whether Join Server goes through the auth handshake
         # at all. Manually typed IPs and Saved/Recent selections always reset
         # this back to "official", matching how they've always behaved.
         self._selected_kind = "official"
-        self._mods_animating  = False
-        self._mods_anim_job   = None
-        self._mods_anim_phase = 0
-        self._patch_animating  = False
-        self._patch_anim_job   = None
-        self._patch_anim_phase = 0
-        self._exe_check_job   = None
+        self._mods_list_cache = {}    # host -> (mods_hash, mods, untracked)
+        self._rejoining = False     # the next launch is the rejoin after installing a server's mods
+        self._server_untracked = []
+        # Every game started: the running-game guard can be overridden.
+        self._game_procs = []
         self._build_ui()
         self._load()
-        # Start at exactly the size the fully-built layout needs, then set
-        # that as the floor — shrinking further would start cutting into
-        # either the log area or the bottom toggle row (whichever runs out
-        # of room first), while growing beyond it just gives the log more
-        # room to breathe. fit_w used to be a hardcoded guess that went
-        # stale every time a row gained another button/checkbox — measuring
-        # it the same way fit_h already was is what actually keeps this
-        # correct going forward.
-        self.update_idletasks()
-        fit_w = max(540, self.winfo_reqwidth())
-        fit_h = self.winfo_reqheight()
-        self.geometry(f"{fit_w}x{fit_h}")
-        self.minsize(fit_w, fit_h)
         _finish_dark_window(self)
         attach_help_tab(self)
+        run_app_ready(self, self._print)
+        _record_launcher_path()
+        self._check_rejection(None, None, startup=True)
+
+    def deiconify(self):
+        self._screen_fit.fit_once()
+        super().deiconify()
 
     # ── UI ─────────────────────────────────────────────────────────────────────
 
     def _build_ui(self):
+        self._screen_fit = ScreenFit(self, BG)
+        body = self._screen_fit.body
         self._header()
 
-        _section_label(self, "Path to 'A Township Tale.exe'")
-        pf = _field(self)
+        _section_label(body, "Path to 'A Township Tale.exe'")
+        pf = _field(body)
         self.v_exe = tk.StringVar()
         self.v_exe.trace_add("write", self._on_exe_changed)
         tk.Entry(pf, textvariable=self.v_exe, bg=SURF, fg=PARCH,
@@ -131,52 +142,52 @@ class ClientLauncher(tk.Tk):
                  bd=6).pack(side="left", fill="x", expand=True)
         _btn(pf, "Browse", self._browse, font=("Segoe UI",9),
              padx=10, pady=6).pack(side="right")
-        btn_row_mods = tk.Frame(self, bg=BG)
+        btn_row_mods = tk.Frame(body, bg=BG)
         btn_row_mods.pack(fill="x", padx=20, pady=(4,0))
-        self._patch_btn = _btn(btn_row_mods, "🩹 Patch", self._on_patch_click,
-             font=("Segoe UI",9), pady=5, padx=10)
-        self._patch_btn.pack(side="left")
-        self._mods_btn = _btn(btn_row_mods, "🧪 Mods", self._open_mods,
-             font=("Segoe UI",9), pady=5, padx=10)
-        self._mods_btn.pack(side="left", padx=(6,0))
+        self._build_mod_buttons(btn_row_mods)
         _btn(btn_row_mods, "🎮 Game Settings", self._open_game_settings,
              font=("Segoe UI",9), pady=5, padx=10).pack(side="right")
 
-        _divider(self)
+        _divider(body)
 
-        _section_label(self, "CHOOSE YOUR USERNAME")
-        nf = _field(self)
+        _section_label(body, "CHOOSE YOUR USERNAME")
+        nf = _field(body)
         self.v_username = tk.StringVar()
         tk.Entry(nf, textvariable=self.v_username, bg=SURF, fg=PARCH,
                  insertbackground=AMBER, relief="flat", font=("Consolas",10),
                  bd=6).pack(fill="x")
 
-        _section_label(self, "CHOOSE YOUR PLATFORM")
-        pf2 = tk.Frame(self, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
+        _section_label(body, "CHOOSE YOUR PLATFORM")
+        pf2 = tk.Frame(body, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
         pf2.pack(fill="x", padx=20, pady=(0,4))
         self.v_platform = tk.StringVar(value="SteamVR")
         _mk_combobox(pf2, self.v_platform, ["SteamVR","Quest","Fly"])
 
-        _divider(self)
+        _divider(body)
 
-        _section_label(self, "Destination (leave blank for localhost)")
-        sf = _field(self)
+        _section_label(body, "Destination (leave blank for localhost)")
+        sf = _field(body)
         self.v_ip = tk.StringVar()
         self.v_ip.trace_add("write", self._on_ip_changed)
-        tk.Entry(sf, textvariable=self.v_ip, bg=SURF, fg=PARCH,
+        ip_entry = tk.Entry(sf, textvariable=self.v_ip, bg=SURF, fg=PARCH,
                  insertbackground=AMBER, relief="flat", font=("Consolas",10),
-                 bd=6).pack(side="left", fill="x", expand=True)
+                 bd=6)
+        ip_entry.pack(side="left", fill="x", expand=True)
+        # A typed or pasted "host:port" splits as the field is left.
+        ip_entry.bind("<FocusOut>", lambda e: self._take_host())
         self.v_port = tk.StringVar(value="1757")
         tk.Entry(sf, textvariable=self.v_port, bg=SURF, fg=PARCH,
                  insertbackground=AMBER, relief="flat", font=("Consolas",10),
                  bd=6, width=6, justify="center").pack(side="left", padx=(4,0))
 
-        btn_row_dest = tk.Frame(self, bg=BG)
+        btn_row_dest = tk.Frame(body, bg=BG)
         btn_row_dest.pack(fill="x", padx=20, pady=(4,0))
-        _btn(btn_row_dest, "⚑ Saved",             self._open_server_list,
-             font=("Segoe UI",9), pady=5, padx=10).pack(side="left")
-        _btn(btn_row_dest, "🌍 Community Servers", self._open_community,
-             font=("Segoe UI",9), pady=5, padx=10).pack(side="left", padx=6)
+        saved_btn = _btn(btn_row_dest, "⚑ Saved",             self._open_server_list,
+             font=("Segoe UI",9), pady=5, padx=10)
+        saved_btn.pack(side="left")
+        community_btn = _btn(btn_row_dest, "🌍 Community Servers", self._open_community,
+             font=("Segoe UI",9), pady=5, padx=10)
+        community_btn.pack(side="left", padx=6)
         self._tickets_btn = _btn(btn_row_dest, "🎫 Tickets",           self._open_tickets,
              font=("Segoe UI",9), pady=5, padx=10)
         self._tickets_btn.pack(side="left", padx=(0,6))
@@ -184,26 +195,30 @@ class ClientLauncher(tk.Tk):
         start_flashing_button(self._tickets_btn,
             lambda: self._has_unseen_ticket_reply, normal_bg=SURF2, alert_bg=RED)
         threading.Thread(target=self._poll_ticket_replies_loop, daemon=True).start()
-        _btn(btn_row_dest, "🖥 Remote Console",    self._open_remote_console,
-             font=("Segoe UI",9), pady=5, padx=10).pack(side="left", padx=(0,6))
-        _btn(btn_row_dest, "🧩 TavernKeeper",     self._open_tavernkeeper,
-             font=("Segoe UI",9), pady=5, padx=10).pack(side="left")
-
-        build_launcher_actions(btn_row_dest, self)
+        console_btn = _btn(btn_row_dest, "🖥 Remote Console",    self._open_remote_console,
+             font=("Segoe UI",9), pady=5, padx=10)
+        console_btn.pack(side="left", padx=(0,6))
+        tk_btn = _btn(btn_row_dest, "🧩 TavernKeeper",     self._open_tavernkeeper,
+             font=("Segoe UI",9), pady=5, padx=10)
+        tk_btn.pack(side="left")
 
         # ── Action area ──────────────────────────────────────────────────────
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x", padx=20, pady=6)
+        tk.Frame(body, bg=BORDER, height=1).pack(fill="x", padx=20, pady=6)
 
-        # Status line shown after Check Server — plain label, not a box
+        # Status line shown after Check Server, with Sync Mods beside it.
+        check_row = tk.Frame(body, bg=BG)
+        check_row.pack(fill="x", padx=22, pady=(0,4))
         self._check_status = tk.StringVar(value="")
-        self._check_label = tk.Label(self, textvariable=self._check_status,
+        self._check_label = tk.Label(check_row, textvariable=self._check_status,
                  bg=BG, fg=MUTED, font=("Segoe UI",9),
-                 justify="left", anchor="w", wraplength=480)
-        self._check_label.pack(fill="x", padx=22, pady=(0,4))
+                 justify="left", anchor="w", wraplength=420)
+        self._check_label.pack(side="left")
+        self._sync_btn = _btn(check_row, "⇄ Sync Mods", self._on_sync_mods,
+                              font=("Segoe UI",9), pady=4, padx=10)
 
         # Check Server, Join Server, and Menu Menu sit side by side.
         # Checking is purely optional/informational now, never a gate on joining.
-        action_row = tk.Frame(self, bg=BG)
+        action_row = tk.Frame(body, bg=BG)
         action_row.pack(fill="x", padx=20, pady=(0,4))
         self._check_btn = _btn(action_row, "🔍  Check Server", self._do_check,
                                 font=("Georgia",12,"bold"), pady=14)
@@ -213,15 +228,26 @@ class ClientLauncher(tk.Tk):
         self._action_btn.pack(side="left", fill="x", expand=True, padx=(4,0))
         self._menu_btn = _btn(action_row, "🏠  Main Menu", self._do_launch_menu, font=("Georgia",12,"bold"), pady=14)
 
+        # Addon buttons go in by key (see addon_hooks), so they never have
+        # to find a built-in button by its text.
+        self._button_rows = {"mods": btn_row_mods, "servers": btn_row_dest, "main": action_row}
+        self._named_buttons = {
+            "setup": self._setup_btn, "mod_manager": self._mod_manager_btn,
+            "saved": saved_btn, "community": community_btn, "tickets": self._tickets_btn,
+            "remote_console": console_btn, "tavernkeeper": tk_btn,
+            "check": self._check_btn, "join": self._action_btn, "menu": self._menu_btn,
+        }
+        build_launcher_actions(self)
+
         # ── Log ───────────────────────────────────────────────────────────────
-        log_header = tk.Frame(self, bg=BG)
+        log_header = tk.Frame(body, bg=BG)
         log_header.pack(fill="x")
         tk.Label(log_header, text="GAME LOG", bg=BG, fg=MUTED,
                  font=("Georgia",8,"bold")).pack(side="left", padx=22, pady=(7,3))
         self._archive_log_btn = _btn(log_header, "🗄 Archive Log", self._on_archive_log_click,
              font=("Segoe UI",7), pady=2, padx=6)
         self._archive_log_btn.pack(side="right", padx=(0,20))
-        lf = tk.Frame(self, bg=BG)
+        lf = tk.Frame(body, bg=BG)
         lf.pack(fill="both", expand=True, padx=20, pady=(0,8))
         lb = tk.Frame(lf, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
         lb.pack(fill="both", expand=True)
@@ -239,7 +265,8 @@ class ClientLauncher(tk.Tk):
 
         # ── Enhanced Debugging / Show MelonLoader toggles ────────────────────
         df = tk.Frame(self, bg=BG)
-        df.pack(side="bottom", fill="x", padx=14, pady=(0,6))
+        df.pack(side="bottom", fill="x", padx=14, pady=(0,6), before=self._screen_fit.shell)
+        self._screen_fit.set_parts(df, self.log)
         self.v_debug_helper = tk.BooleanVar(value=False)
         tk.Checkbutton(df, text="Enhanced Debugging", variable=self.v_debug_helper,
                        command=self._save, bg=BG, fg=MUTED, selectcolor=SURF,
@@ -252,14 +279,26 @@ class ClientLauncher(tk.Tk):
                        activebackground=BG, activeforeground=AMBER,
                        padx=0, pady=0, borderwidth=0, highlightthickness=0,
                        font=("Segoe UI",7)).pack(side="left", padx=(8,0))
+        self.v_quick_join = tk.BooleanVar(value=quick_join_on())
+        tk.Checkbutton(df, text="Quick Join", variable=self.v_quick_join,
+                       command=lambda: set_quick_join(self.v_quick_join.get()),
+                       bg=BG, fg=MUTED, selectcolor=SURF,
+                       activebackground=BG, activeforeground=AMBER,
+                       padx=0, pady=0, borderwidth=0, highlightthickness=0,
+                       font=("Segoe UI",7)).pack(side="left", padx=(8,0))
         _btn(df, "🗑 Wipe Cache", self._wipe_cache,
              font=("Segoe UI",7), pady=2, padx=6).pack(side="right")
         self._addons_btn = _btn(df, "🧩 Addons", self._open_addons,
              font=("Segoe UI",7), pady=2, padx=6)
         self._addons_btn.pack(side="right", padx=(0,6))
 
+    def button(self, key):
+        """A launcher button by key, built-in or an addon's (see addon_hooks), or None."""
+        return self._named_buttons.get(key)
+
     def _header(self):
-        h = tk.Frame(self, bg=SURF, height=64)
+        body = self._screen_fit.body
+        h = tk.Frame(body, bg=SURF, height=64)
         h.pack(fill="x"); h.pack_propagate(False)
 
         canvas = tk.Canvas(h, bg=SURF, highlightthickness=0, bd=0)
@@ -306,7 +345,7 @@ class ClientLauncher(tk.Tk):
                                                      window=self._token_btn, state="hidden")
 
         canvas.bind("<Configure>", self._on_header_resize)
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x")
+        tk.Frame(body, bg=BORDER, height=1).pack(fill="x")
 
     def _on_header_resize(self, event):
         """Rescales the banner to fill the header exactly, and keeps the
@@ -398,139 +437,28 @@ class ClientLauncher(tk.Tk):
         _finish_dark_window(win)
         win.transient(self)
         win.grab_set()
+        # Mid-join, the mod comparison opening next would grab the input.
+        win.wait_window()
 
-    # ── Mods alert / animation ──────────────────────────────────────────────
-    # Unlike the token badge, this flashes only *while there's a problem* —
-    # a mod missing or out of date — and stops on its own once resolved.
+    # ── Setup / Mod Manager hooks (see LauncherCommon) ─────────────────────────
 
-    def _on_exe_changed(self, *_):
-        if self._exe_check_job:
-            try: self.after_cancel(self._exe_check_job)
-            except Exception: pass
-        self._exe_check_job = self.after(800, self._refresh_tool_states)
+    def _setup_window_kwargs(self):
+        return {"is_game_running": self._game_is_running}
 
-    def _refresh_tool_states(self):
-        """Enables/disables the Patch and Mods buttons based on whether a
-        valid game exe is selected, then separately refreshes each button's
-        own flashing-alert condition. State is only ever touched here, and
-        the animation loops below only ever touch bg/fg — kept deliberately
-        separate so neither path can clobber the other."""
-        exe = self.v_exe.get().strip()
-        valid = bool(exe and os.path.isfile(exe))
-        state = "normal" if valid else "disabled"
-        try: self._patch_btn.config(state=state)
-        except Exception: pass
-        try: self._mods_btn.config(state=state)
-        except Exception: pass
-        self._refresh_mods_alert()
-        self._refresh_patch_alert(exe)
+    def _mod_manager_kwargs(self):
+        return {"is_game_running": self._game_is_running}
 
-    def _refresh_mods_alert(self):
-        self._refresh_menu_btn()
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            self._set_mods_alert(False)
-            return
-        game_dir = os.path.dirname(exe)
-        def worker():
-            try:
-                need = _mods_need_attention(game_dir)
-            except Exception:
-                need = False
-            self.after(0, lambda: self._set_mods_alert(need))
-        threading.Thread(target=worker, daemon=True).start()
+    def _alert_probe(self, game_dir):
+        return _tavernessentials_installed(game_dir)
 
-    def _set_mods_alert(self, needed):
-        if needed: self._start_mods_animation()
-        else:      self._stop_mods_animation()
-
-    def _start_mods_animation(self):
-        if self._mods_animating: return
-        self._mods_animating = True
-        self._mods_anim_phase = 0
-        self._animate_mods_btn()
-
-    def _animate_mods_btn(self):
-        if not self._mods_animating: return
-        bg, fg = (SURF2, AMBER) if self._mods_anim_phase % 2 == 0 else ("#5a3d0e", "#ffd080")
-        try: self._mods_btn.config(bg=bg, fg=fg)
-        except Exception: return
-        self._mods_anim_phase += 1
-        self._mods_anim_job = self.after(450, self._animate_mods_btn)
-
-    def _stop_mods_animation(self):
-        self._mods_animating = False
-        if self._mods_anim_job:
-            try: self.after_cancel(self._mods_anim_job)
-            except Exception: pass
-            self._mods_anim_job = None
-        try: self._mods_btn.config(bg=SURF2, fg=PARCH)
-        except Exception: pass
-
-    # ── Patch button ────────────────────────────────────────────────────────
-
-    def _refresh_patch_alert(self, exe):
-        """Flash the Patch button only while the patch DLL is actually
-        present AND not already applied — a real on-disk check (see
-        _patch_is_applied), so it correctly reflects reality even if the
-        other launcher (client/server) already did this for the same game."""
-        if not exe or not os.path.isfile(exe):
-            self._stop_patch_animation()
-            return
-        def worker():
-            try:
-                need = os.path.isfile(_patch_source_path()) and not _patch_is_applied(exe)
-            except Exception:
-                need = False
-            self.after(0, lambda: self._start_patch_animation() if need else self._stop_patch_animation())
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _start_patch_animation(self):
-        if self._patch_animating: return
-        self._patch_animating = True
-        self._patch_anim_phase = 0
-        self._animate_patch_btn()
-
-    def _animate_patch_btn(self):
-        if not self._patch_animating: return
-        bg, fg = ("#1a3d2a", "#80d8aa") if self._patch_anim_phase % 2 == 0 else ("#0d2419", "#50aa7a")
-        try: self._patch_btn.config(bg=bg, fg=fg)
-        except Exception: return
-        self._patch_anim_phase += 1
-        self._patch_anim_job = self.after(450, self._animate_patch_btn)
-
-    def _stop_patch_animation(self):
-        self._patch_animating = False
-        if self._patch_anim_job:
-            try: self.after_cancel(self._patch_anim_job)
-            except Exception: pass
-            self._patch_anim_job = None
-        try: self._patch_btn.config(bg=SURF2, fg=PARCH)
-        except Exception: pass
-
-    def _on_patch_click(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Game not found",
-                "Please set the path to 'A Township Tale.exe' above first.", parent=self)
-            return
-
-        def worker():
-            try:
-                result = apply_patch(exe)
-                messages = {
-                    "downloaded": "Downloaded the latest Tavern patch from GitHub and applied it.",
-                    "bundled": "Couldn't reach GitHub, so the version bundled with this "
-                               "launcher was applied instead.",
-                    "current": "Already up to date — no changes were needed.",
-                }
-                msg = messages.get(result, "Root.Township.dll has been replaced with the Tavern patch.")
-                self.after(0, lambda: (
-                    messagebox.showinfo("Patch applied", msg, parent=self),
-                    self._refresh_patch_alert(exe)))
-            except RuntimeError as e:
-                self.after(0, lambda err=str(e): messagebox.showerror("Patch failed", err, parent=self))
-        threading.Thread(target=worker, daemon=True).start()
+    def _alert_probe_done(self, te_installed):
+        """Main Menu needs TavernEssentials, which fills its server boards."""
+        packed = self._menu_btn.winfo_manager() == "pack"
+        if te_installed and not packed:
+            self._menu_btn.pack(side="left", fill="x", expand=True, padx=(4, 0),
+                                after=self._action_btn)
+        elif not te_installed and packed:
+            self._menu_btn.pack_forget()
 
     # ── Persistence ────────────────────────────────────────────────────────────
 
@@ -548,6 +476,7 @@ class ClientLauncher(tk.Tk):
         self.v_platform.set(saved_platform if saved_platform in ("SteamVR", "Quest", "Fly") else "SteamVR")
         self.v_ip.set(cfg.get("last_ip",""))
         self.v_port.set(cfg.get("last_port","1757"))
+        self._take_host()   # a "host:port" saved before they were split
         self.v_debug_helper.set(cfg.get("debug_helper", False))
         self.v_show_melonloader.set(cfg.get("show_melonloader", False))
         self._print("Ready. Enter a server IP, then Check Server (optional) or Join Server.", "dim")
@@ -562,6 +491,7 @@ class ClientLauncher(tk.Tk):
         # Update check runs a couple seconds after startup, off the UI
         # thread, so it never delays the window actually appearing.
         self.after(2000, self._check_for_launcher_update)
+        self.after(1200, lambda: self._report_partial_update(_updater))
 
     def _check_for_launcher_update(self):
         if _updater is None:
@@ -587,7 +517,7 @@ class ClientLauncher(tk.Tk):
                 # on success — if we get here at all, something went wrong
                 # after the point of no return.
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Update failed",
+                self.after(0, lambda e=e: messagebox.showerror("Update failed",
                     f"Couldn't apply the update:\n{e}\n\n"
                     "The current version is unaffected — nothing was replaced.", parent=self))
         threading.Thread(target=worker, daemon=True).start()
@@ -629,18 +559,20 @@ class ClientLauncher(tk.Tk):
 
     def _open_server_list(self):
         def on_select(ip, name, port="1757"):
-            self.v_ip.set(ip); self.v_port.set(str(port))
+            host, typed_port = split_host_port(ip)
+            self.v_ip.set(host); self.v_port.set(str(typed_port or port))
             self._selected_kind = "official"; self._save()
         ServerListPanel(self, on_select)
 
     def _open_community(self):
         def on_select(ip, name, kind, port="1757"):
-            self.v_ip.set(ip); self.v_port.set(str(port))
+            host, typed_port = split_host_port(ip)
+            self.v_ip.set(host); self.v_port.set(str(typed_port or port))
             self._selected_kind = kind; self._save()
         CommunityBrowser(self, on_select)
 
     def _open_tickets(self):
-        TicketsWindow(self, default_host=self.v_ip.get().strip(),
+        TicketsWindow(self, default_host=split_host_port(self.v_ip.get())[0],
                      default_username=self.v_username.get().strip())
 
     def _poll_ticket_replies_loop(self):
@@ -671,23 +603,18 @@ class ClientLauncher(tk.Tk):
 
     def _open_remote_console(self):
         win = RemoteConsoleWindow(self)
-        host = self.v_ip.get().strip()
+        host = split_host_port(self.v_ip.get())[0]
         if host:
             win.v_host.set(host)
 
     def _open_tavernkeeper(self):
         win = TavernKeeperWindow(self)
-        host = self.v_ip.get().strip()
+        host = split_host_port(self.v_ip.get())[0]
         if host:
             win.v_host.set(host)
 
-    def _open_mods(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Game not found",
-                "Please set the path to 'A Township Tale.exe' above first.", parent=self)
-            return
-        ModsWindow(self, exe, on_status_change=self._refresh_mods_alert)
+    def _game_is_running(self):
+        return any_game_running(self._game_procs)
 
     def _open_addons(self):
         from client.core import addon_loader
@@ -701,6 +628,17 @@ class ClientLauncher(tk.Tk):
         exe = self.v_exe.get().strip()
         return os.path.dirname(exe) if exe and os.path.isfile(exe) else None
 
+    def _take_host(self):
+        """The destination field's host. A ":port" typed or pasted onto it
+        moves to the port field first (see split_host_port)."""
+        host, port = split_host_port(self.v_ip.get())
+        if port is not None:
+            kind = self._selected_kind      # the field's trace resets it
+            self.v_ip.set(host)
+            self.v_port.set(str(port))
+            self._selected_kind = kind
+        return host
+
     def _on_ip_changed(self, *_):
         """Clear the stale check-status line whenever the IP field changes —
         Check Server and Join Server are both independent from here on, so
@@ -709,14 +647,20 @@ class ClientLauncher(tk.Tk):
         know the kind of, so fall back to the flow that's always applied."""
         self._server_ok    = False
         self._checked_host = None
+        self._checked_display = None
+        self._checked_mods_hash = None
         self._selected_kind = "official"
         self._check_status.set("")
         try: self._check_label.config(fg=MUTED)
         except: pass
+        self._show_sync_button(False)
 
     # ── Log helpers ─────────────────────────────────────────────────────────
 
     def _print(self, msg, tag=""):
+        if threading.current_thread() is not threading.main_thread():
+            self.after(0, lambda: self._print(msg, tag))
+            return
         self.log.config(state="normal")
         self.log.insert("end", f"[{time.strftime('%H:%M:%S')}] {msg}\n", tag)
         self.log.see("end"); self.log.config(state="disabled")
@@ -791,6 +735,13 @@ class ClientLauncher(tk.Tk):
         return {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 
     def _on_join_clicked(self):
+        # Asked before anything else, so no game-folder write precedes it.
+        if not confirm_while_game_running(
+                self, self._game_is_running,
+                "Joining a server (which first re-syncs your mods)"):
+            self._print("The game is already running; close it first, then "
+                        "join again.", "warn")
+            return
         # Archive the previous log before joining.
         self._action_btn.config(state="disabled")
         self._archive_log_with_tailer_paused(self._on_pre_join_archive_done)
@@ -800,6 +751,8 @@ class ClientLauncher(tk.Tk):
             self._print(f"Log archived to {result}", "ok")
         elif not locked and result != "No active log file found to archive.":
             self._print(f"Couldn't archive previous log: {result}", "err")
+        # Both launch paths can return early, which would leave Join greyed out.
+        self._action_btn.config(state="normal")
         if self._selected_kind == "headless":
             self._do_launch_headless()
         else:
@@ -816,7 +769,7 @@ class ClientLauncher(tk.Tk):
             try: self._check_label.config(fg=MUTED)
             except: pass
             return
-        ip   = self.v_ip.get().strip()
+        ip   = self._take_host()
         host = ip if ip else "127.0.0.1"
         self._check_btn.config(state="disabled")
         self._check_status.set(f"Checking {host}…")
@@ -832,25 +785,37 @@ class ClientLauncher(tk.Tk):
                 pw_req  = resp.get("password_required", False)
                 wl      = resp.get("whitelist_enabled", False)
                 game_port = resp.get("game_port")
+                mods_count = resp.get("mods_count")
                 lines   = [f"✔  {sv_name}  —  {ms} ms"]
                 flags   = []
                 if pw_req: flags.append("🔒 Password required")
                 if wl:     flags.append("📋 Whitelist active")
                 if game_port: flags.append(f"Port {game_port}")
+                if mods_count is not None:
+                    flags.append(f"🧩 {mods_count} mod{'s' if mods_count != 1 else ''}")
                 if flags:  lines.append("  ".join(flags))
                 msg = "\n".join(lines)
-                self.after(0, lambda: self._check_ok(host, msg, game_port))
+                resolved = _resolve_ip_for_game(host)
+                mods_hash = resp.get("mods_hash")
+                self.after(0, lambda: self._check_ok(resolved, host, msg,
+                                                     game_port, mods_count, mods_hash))
             else:
                 self.after(0, lambda: self._check_fail(f"Unexpected response from {host}"))
         except Exception as e:
-            self.after(0, lambda: self._check_fail(f"✘  Cannot reach server — {e}"))
+            self.after(0, lambda e=e: self._check_fail(f"✘  Cannot reach server — {e}"))
 
-    def _check_ok(self, host, msg, game_port=None):
+    def _check_ok(self, host, display_host, msg, game_port=None, mods_count=None,
+                  mods_hash=None):
         self._server_ok    = True
+        # Resolved, as the join's is: declines and the mods-list cache key on it.
         self._checked_host = host
+        self._checked_display = display_host
+        self._checked_mods_hash = mods_hash
         self._check_status.set(msg)
         self._check_label.config(fg=GREEN)
         self._check_btn.config(state="normal")
+        # Zero counts: syncing to no mods still deactivates what's active here.
+        self._show_sync_button(mods_count is not None)
         # The server just told us its actual configured port — trust that
         # over whatever was already in the field, since it's the ground truth.
         if game_port:
@@ -859,9 +824,378 @@ class ClientLauncher(tk.Tk):
     def _check_fail(self, msg):
         self._server_ok    = False
         self._checked_host = None
+        self._checked_display = None
+        self._checked_mods_hash = None
         self._check_status.set(msg)
         self._check_label.config(fg=RED)
         self._check_btn.config(state="normal")
+        self._show_sync_button(False)
+
+    # ── Mod reconciliation ────────────────────────────────────────────────────
+
+    def _show_sync_button(self, show):
+        if show:
+            self._sync_btn.pack(side="right", padx=(8,0))
+        else:
+            self._sync_btn.pack_forget()
+
+    def _get_server_mods(self, host, mods_hash=None):
+        """The server's mods list, cached per host against its mods_hash, or
+        None when it reports none (unlike [], which deactivates everything).
+        Its untracked mods go to self._server_untracked."""
+        if mods_hash is None:
+            try:
+                resp, _ms = ping_server(host)
+            except Exception:
+                return None
+            mods_hash = resp.get("mods_hash")
+        if not mods_hash:
+            return None
+        cached = self._mods_list_cache.get(host)
+        if cached and cached[0] == mods_hash:
+            self._server_untracked = cached[2]
+            return cached[1]
+        try:
+            server_mods, untracked = fetch_server_mods(host)
+        except Exception as e:
+            self._print(f"Could not fetch the server's mod list: {e}", "warn")
+            return None
+        self._mods_list_cache[host] = (mods_hash, server_mods, untracked)
+        self._server_untracked = untracked
+        return server_mods
+
+    def _report_server_untracked(self):
+        if not self._server_untracked:
+            return
+        for entry in self._server_untracked:
+            self._print(f"  • {entry['name']}", "warn")
+        self._print("This server runs the mods above, which it didn't install "
+                    "through a mod manager. Your launcher can't identify or "
+                    "install them, and the server won't stop you joining "
+                    "without them.", "warn")
+
+    def _on_sync_mods(self):
+        host = self._checked_host
+        if not host:
+            return
+        exe = self._require_exe()
+        if not exe:
+            return
+        if not confirm_while_game_running(self, self._game_is_running,
+                                          "Syncing this server's mods"):
+            self._print("The game is already running; close it first, then "
+                        "sync again.", "warn")
+            return
+        display = self._checked_display or host
+        self._print(f"Checking which mods {display} needs…", "dim")
+        self._reconcile_mods(host, exe, display=display,
+                             mods_hash=self._checked_mods_hash)
+
+    def _set_sync_busy(self, busy):
+        state = "disabled" if busy else "normal"
+        for btn in (self._sync_btn, self._check_btn, self._action_btn):
+            btn.config(state=state)
+
+    def _open_mod_diff(self, plan, server_mods, game_dir, host, joining,
+                       on_applied=None, on_cancel=None, display_host=None,
+                       scene=None):
+        """The comparison window, read-only without on_applied. It edits
+        `plan` to the player's choices before on_applied(window) renders it."""
+        rows = mods.build_mod_diff(game_dir, server_mods, plan)
+        label = (f"{display_host or host}  "
+                 f"({'joining' if joining else 'sync only'})")
+        action = None
+        if on_applied is not None:
+            # Before the window edits the plan, to tell what the player changed.
+            was_declined = {mod_id for mod_id, _v in plan.declined}
+            was_deactivating = list(plan.to_deactivate)
+            action = lambda win: self._apply_mod_plan(
+                win, game_dir, plan, on_applied, host,
+                was_declined=was_declined, was_deactivating=was_deactivating,
+                scene=scene)
+        return ModDiffWindow(
+            self, rows, plan, server_label=label, apply_action=action,
+            close_on_success=joining, on_cancel=on_cancel)
+
+    def _apply_mod_plan(self, win, game_dir, plan, on_applied, host=None,
+                        was_declined=(), was_deactivating=(), scene=None):
+        self._set_sync_busy(True)
+        cfg = load_cfg()
+        if host:
+            # Saved before rendering, so the choice survives a failed apply.
+            try:
+                mods.set_declined(cfg, host, win.declined)
+            except Exception as e:
+                self._print(f"Could not save your recommended-mod choices: {e}", "warn")
+        for mod_id in win.pinned_keeps:
+            try:
+                mods.add_pin(cfg, mod_id)
+                self._print(f"Pinned {mod_id} - it will stay enabled on every "
+                            f"server (undo in Mod Manager with Keep Enabled).", "dim")
+            except Exception as e:
+                self._print(f"Could not pin {mod_id}: {e}", "warn")
+
+        def report(msg):
+            self._print(msg, "dim")
+            win.set_status(msg)
+
+        def failed(err):
+            self._set_sync_busy(False)
+            self._print(f"Applying the mod changes failed: {err}", "err")
+            win.apply_finished(False, f"Couldn't apply the changes: {err}")
+
+        # plan_join never resolved a mod whose decline was taken back, so it
+        # needs a re-plan against the declines just saved; a Keep isn't saved.
+        undeclined = set(was_declined) - set(win.declined)
+        kept = [m for m in was_deactivating if m not in plan.to_deactivate]
+
+        def render():
+            live = plan
+            if undeclined and host:
+                live = self._replan_for_undeclined(game_dir, host, win,
+                                                   undeclined, kept, scene)
+            mods.render_active_set(
+                game_dir, live,
+                lambda m: self.after(0, lambda: report(m)),
+                lambda i, s: self.after(0, lambda: win.set_step(i, s)))
+        run_bg(self, render, on_ok=lambda _: on_applied(win), on_err=failed)
+
+    def _replan_for_undeclined(self, game_dir, host, win, undeclined, kept, scene):
+        """On the apply worker. Raises rather than fall back to the plan on
+        screen, which can't install what the row promised."""
+        kind, payload = self._build_mod_plan(game_dir, host, scene)
+        if kind != "plan":
+            raise mods.ModManagerError(
+                f"couldn't re-check this server's mods after you turned "
+                f"{', '.join(sorted(undeclined))} back on: {payload}")
+        fresh, _server_mods = payload
+        if fresh.blocking:
+            raise mods.ModManagerError(
+                "this server now needs mods that aren't available from any "
+                "source you've added; check the server again")
+        # The window's edits again, so a failed config save can't install a decline.
+        declined = set(win.declined)
+        fresh.entries = [e for e in fresh.entries if e.mod_id not in declined]
+        fresh.to_deactivate = [m for m in fresh.to_deactivate if m not in kept]
+        # An unsuppliable recommendation is simply absent, so say so.
+        unresolved = [m for m in sorted(undeclined)
+                      if m not in {e.mod_id for e in fresh.entries}]
+        if unresolved:
+            self._print(f"Couldn't install {', '.join(unresolved)}: this server "
+                        f"recommends it but no source you've added has it. "
+                        f"Joining isn't affected.", "warn")
+        self.after(0, lambda: win.retarget(fresh))
+        return fresh
+
+    def _build_mod_plan(self, game_dir, host, scene=None, mods_hash=None):
+        """On a worker: ("skip", reason) when there's nothing to sync against,
+        ("error", message), or ("plan", (plan, server_mods))."""
+        self._server_untracked = []
+        if not (_melonloader_installed(game_dir) and _tavernlib_installed(game_dir)):
+            return "skip", ("Community mods need MelonLoader and TavernLib "
+                            "installed before they can load. Install them from "
+                            "the Setup window first.")
+        wrong_ml = melonloader_pin_mismatch(game_dir)
+        if wrong_ml:
+            self._print(f"This game has MelonLoader {format_version(wrong_ml)}, but mods need "
+                        f"{MELONLOADER_PINNED_NAME}, so they may not load. Install it from "
+                        f"the Setup window.", "warn")
+
+        try:
+            adopted = mods.adopt_installed_mods(game_dir, CLIENT_TARGET)
+            if adopted:
+                self._print(f"Cached {len(adopted)} already-installed mod(s): "
+                            f"{', '.join(adopted)}", "dim")
+        except Exception as e:
+            self._print(f"Could not cache the currently-installed mods: {e}", "warn")
+
+        server_mods = self._get_server_mods(host, mods_hash)
+        if server_mods is None:
+            return "skip", ("This server didn't report what mods it runs, so "
+                            "there's nothing to sync against.")
+
+        cfg = load_cfg()
+        repo_bases = mods.list_repos(cfg)
+        index = mods.fetch_indexes(repo_bases)
+
+        pinned = mods.list_pinned(cfg)
+        declined = mods.list_declined(cfg, host)
+        try:
+            plan = mods.plan_join(game_dir, server_mods, index, repo_bases,
+                                  pinned, declined, scene=scene)
+        except mods.ModManagerError as e:
+            return "error", str(e)
+
+        for mod_id, version in plan.unresolved_pins:
+            self._print(f"Your pinned mod {mod_id} ({version}) isn't in any "
+                        f"source you've added, so it can't be installed. This "
+                        f"doesn't affect joining - remove the pin in Mod "
+                        f"Manager to stop this notice.", "warn")
+        return "plan", (plan, server_mods)
+
+    def _verify_mod_parity(self, server_mods, installed):
+        """(id, needed, have) per required mod `installed` doesn't match;
+        TavernLib's ModParity.CheckJoin rule."""
+        required = {m["id"]: m.get("version") for m in server_mods
+                    if CLIENT_TARGET in (m.get("targets") or [])
+                    and mods.parity_required(m)}
+        have = {m["id"]: m.get("version") for m in installed}
+        return [(mid, ver, have.get(mid)) for mid, ver in required.items()
+                if not ver or have.get(mid) != ver]
+
+    def _build_divergence(self, server_mods, installed):
+        """Warnings for a mod at the same version but a different client_windows build."""
+        have = {m["id"]: m for m in installed}
+        warnings = []
+        for m in server_mods:
+            local = have.get(m["id"])
+            if not local or local.get("version") != m.get("version"):
+                continue
+            shas = m.get("target_sha256")
+            server_sha = str((shas if isinstance(shas, dict) else {}).get(CLIENT_TARGET) or "").lower()
+            entry = (local.get("installed") or {}).get(CLIENT_TARGET) or {}
+            local_sha = str(entry.get("sha256") or "").lower()
+            if server_sha and local_sha and server_sha != local_sha:
+                warnings.append(
+                    f"Heads up: {m['id']} {m.get('version')} is the same "
+                    f"version on both sides but a different build (the "
+                    f"published file changed without a version bump). The "
+                    f"server won't block your join over it, but if this mod "
+                    f"misbehaves in-game, that's why - worth telling the "
+                    f"server owner.")
+        return warnings
+
+    def _post_render_check(self, game_dir, server_mods):
+        """One read of Mods/ for the parity check, the advisory and the mod list."""
+        installed = _enabled_mods(game_dir)
+        return (self._verify_mod_parity(server_mods, installed),
+                self._build_divergence(server_mods, installed), installed)
+
+    def _reconcile_mods(self, host, exe, then=None, scene=None, display=None,
+                        mods_hash=None):
+        """Plan, compare, apply, then verify parity, which a render never
+        skips: an accepted pin conflict can still leave a mismatch. With
+        `then` this is the join: then(installed) launches once parity holds,
+        and a server with nothing to sync against fails open."""
+        joining = then is not None
+        game_dir = os.path.dirname(exe)
+        self._set_sync_busy(True)
+
+        def abort(msg=None, tag="err"):
+            if msg:
+                self._print(msg, tag)
+            self._rejoining = False   # so a later join asks again
+            self._set_sync_busy(False)
+
+        def verify(server_mods, win=None):
+            def check_failed(e):
+                abort(f"Couldn't check your mods after applying: {e}")
+                if win is not None:
+                    win.apply_finished(False, f"Couldn't check your mods: {e}")
+            self._set_sync_busy(True)
+            run_bg(self, lambda: self._post_render_check(game_dir, server_mods),
+                   on_ok=lambda result: verified(*result, win=win),
+                   on_err=check_failed)
+
+        def verified(mismatched, warnings, installed, win=None):
+            if mismatched:
+                lines = "; ".join(f"{mid} needs {ver}, have {have_ver or 'nothing'}"
+                                  for mid, ver, have_ver in mismatched)
+                abort(f"Mods still don't match this server ({lines}); joining "
+                      f"would be rejected{', not launching' if joining else ''}.")
+                if win is not None:
+                    win.apply_finished(False,
+                        "Your mods still don't match this server: " + lines +
+                        (". Joining would be rejected, so the game wasn't launched."
+                         if joining else "."))
+                return
+            for warning in warnings:
+                self._print(warning, "warn")
+            self._set_sync_busy(False)
+            if joining:
+                if win is not None:
+                    win.apply_finished(True)      # closes it; the launch follows
+                then(installed)
+                return
+            self._print("Mods are now in sync with the server.", "ok")
+            if win is not None:
+                win.apply_finished(True, "Your mods now match this server, so "
+                                         "joining won't need to download anything.")
+
+        def planned(result):
+            kind, payload, installed = result
+            self._report_server_untracked()
+            if kind == "skip":
+                if joining:
+                    self._print(payload, "warn")
+                    self._set_sync_busy(False)
+                    then(installed)               # fail open, never block a join
+                else:
+                    abort(payload, "warn")
+                return
+            if kind == "error":
+                abort(f"Could not resolve this server's mods: {payload}")
+                return
+
+            plan, server_mods = payload
+            if plan.blocking:
+                # Shown read-only: it names a source to add, or there is none.
+                if joining:
+                    reasons = []
+                    if plan.missing:
+                        reasons.append("aren't in any source you've added")
+                    if plan.needs_repo:
+                        reasons.append("are only in a source you haven't added yet "
+                                       "(the comparison names it)")
+                    if plan.withdrawn:
+                        reasons.append("have been withdrawn, so the host needs to update them "
+                                       "(the comparison says why)")
+                    self._print("This server needs mods that "
+                                + " or ".join(reasons) + "; not launching.", "err")
+                abort()
+                self._open_mod_diff(plan, server_mods, game_dir, host, joining,
+                                    display_host=display)
+                return
+
+            # Sync shows even an all-matching table; a join skips it.
+            changed = [e for e in plan.entries if not e.active]
+            if joining and not (changed or plan.to_deactivate or plan.pin_conflicts):
+                verify(server_mods)
+                return
+            # Quick join, or the rejoin the player agreed to after a refusal (which lists only the mods
+            # that fit in the game's message): no window, unless a pin needs a choice.
+            if joining and (quick_join_on() or self._rejoining) and not plan.pin_conflicts:
+                self._print("Matching this server's mods.", "warn")
+                run_bg(self, lambda: mods.render_active_set(
+                           game_dir, plan, lambda m: self.after(0, lambda: self._print(m, "dim")),
+                           lambda i, s: None),
+                       on_ok=lambda _: verify(server_mods),
+                       on_err=lambda e: abort(f"Applying the mod changes failed: {e}"))
+                return
+
+            def cancelled(win):
+                if joining and not win.apply_attempted:
+                    abort("Mod changes declined; not launching.", "warn")
+                else:
+                    self._set_sync_busy(False)
+
+            self._set_sync_busy(False)
+            self._open_mod_diff(
+                plan, server_mods, game_dir, host, joining,
+                on_applied=lambda win: verify(server_mods, win),
+                on_cancel=cancelled, display_host=display, scene=scene)
+
+        def make_plan():
+            kind, payload = self._build_mod_plan(game_dir, host, scene, mods_hash)
+            installed = None
+            if joining and kind == "skip":
+                # For the fail-open launch's mod list.
+                try: installed = _enabled_mods(game_dir)
+                except Exception: pass
+            return kind, payload, installed
+
+        run_bg(self, make_plan, on_ok=planned,
+               on_err=lambda e: abort(f"Could not check this server's mods: {e}"))
 
     # ── Launch ────────────────────────────────────────────────────────────────
 
@@ -907,7 +1241,7 @@ class ClientLauncher(tk.Tk):
         username = self.v_username.get().strip()
         platform = self.v_platform.get()
         platform = PLATFORM_DISPLAY_TO_BACKEND.get(platform, platform)
-        ip       = self.v_ip.get().strip()
+        ip       = self._take_host()
         display_host = ip if ip else "127.0.0.1"
         # Resolved once and used everywhere identity-sensitive matters (token
         # lookup, the auth handshake, and the game's own launch arg) — a
@@ -990,19 +1324,14 @@ class ClientLauncher(tk.Tk):
             return
 
         self._print(f"Welcomed as {username} (ID {user_id})", "ok")
-        # Skipped for localhost specifically: this resync clears and
-        # repopulates the flat CustomAssets/ folder that TavernLib reads
-        # from, regardless of whether the game process it's running inside
-        # is acting as your server or as a client -- there's no per-role
-        # distinction at that level. If you're hosting your own server AND
-        # joining it from the same machine, this resync was touching the
-        # exact same folder your own server process depends on, and could
-        # race with it (briefly empty/incomplete right as the server
-        # itself starts up and does its own one-time scan). A local server
-        # owner's folder is already exactly what's needed -- there's
-        # nothing to download from yourself over the network.
-        if host not in ("127.0.0.1", "localhost", socket.gethostname()):
-            run_post_auth_hooks(host, self._print)
+        # Hooks written as fn(host, log_fn) are still skipped for localhost:
+        # custom_models' resync clears and repopulates the flat CustomAssets/
+        # folder that TavernLib reads from, whether the game process is your
+        # server or a client. Hosting and joining from the same machine, that
+        # resync raced the server's own one-time scan of the same folder.
+        # A hook that takes is_local runs here too and decides for itself.
+        is_local = host in ("127.0.0.1", "localhost", socket.gethostname())
+        run_post_auth_hooks(host, self._print, is_local=is_local)
         self._show_token_button()
         if token_is_new and not had_token_before:
             # The very first token file this launcher has ever created on this
@@ -1021,6 +1350,32 @@ class ClientLauncher(tk.Tk):
         recent.insert(0, {"name": sv_name, "ip": display_host, "port": self.v_port.get()})
         cfg["recent_servers"] = recent[:20]
         save_cfg(cfg)
+
+        self._reconcile_mods(host, exe, lambda installed: self._launch_game(
+            exe, ip, host, platform, username, user_id, token,
+            lambda: self._do_launch(password=None),
+            scene_arg=scene_arg, installed=installed, kind="join", label=sv_name),
+            scene=mods.scene_from_arg(scene_arg))
+
+    def _mods_list(self, game_dir, installed=None):
+        """{id: version} of the enabled mods, for set_mods; None when Mods/ can't be read."""
+        try:
+            if installed is None:
+                installed = _enabled_mods(game_dir)
+            return {m["id"]: m.get("version", "") for m in installed}
+        except Exception as e:
+            self._print(f"Could not read installed mods for the join handshake: {e}", "warn")
+            return None
+
+    def _launch_game(self, exe, ip, host, platform, username, user_id, token,
+                     relaunch, scene_arg=None, installed=None, kind="join", label=None):
+        """The shared tail of both join paths; `installed` is what the verify
+        read, for the mod list. A headless join has no token and no handshake."""
+        mods_list = self._mods_list(os.path.dirname(exe), installed) if token else None
+        if mods_list is not None:
+            error = send_mods(host, username, token, mods_list)
+            if error:
+                self._print(f"Couldn't send your mod list, so the server may refuse the join: {error}", "warn")
 
         access, refresh, identity = build_tokens(user_id, username, token)
         args = [exe, "/force_offline",
@@ -1043,32 +1398,122 @@ class ClientLauncher(tk.Tk):
             # told us during the auth handshake that it needs this, so the
             # client has to match, not choose for itself.
             args.append(scene_arg)
+        if self._rejoining:
+            # TavernLib won't quick-join again from this launch, so a server that still refuses can't loop.
+            args.append("/tavern_rejoin")
+            self._rejoining = False
+
+        _delete_last_rejection_file()
 
         self._print(f"Launching on {platform or 'default'}…", "warn")
-        try:
-            # Whether MelonLoader's own console window shows up is controlled
-            # by the Show MelonLoader toggle: hiding it means redirecting the
-            # child's std handles at creation time (which is what makes it
-            # skip AllocConsole); showing it means leaving them alone.
-            run_before_launch_hooks(host, exe, self._print)
-            proc = subprocess.Popen(args, cwd=os.path.dirname(exe),
-                                    **self._popen_console_kwargs())
-            self._print(f"Game running (PID {proc.pid})", "ok")
-        except Exception as e:
-            self._print(f"Launch failed: {e}", "err")
+        proc = self.spawn_game(kind, args, host=host, port=_valid_port(self.v_port.get()),
+                               label=label)
+        if proc:
+            threading.Thread(target=self._watch_for_rejection,
+                             args=(proc, host, relaunch), daemon=True).start()
         self._action_btn.config(state="normal")
+
+    def _watch_for_rejection(self, proc, host, relaunch):
+        """On a thread: after the game exits, reads the last_rejection.json
+        TavernLib writes when a server denies the join over mods. The launch
+        deleted any stale copy, so one present now is this attempt's."""
+        proc.wait()
+        self.after(0, lambda: self.v_quick_join.set(quick_join_on()))   # TavernLib may have switched it
+        self._check_rejection(host, relaunch)
+
+    def _check_rejection(self, host, relaunch, startup=False):
+        """At startup, only a recent one the game handed over (rejoin) counts:
+        TavernLib started this launcher for it."""
+        path = _last_rejection_path()
+        try:
+            if startup and time.time() - os.path.getmtime(path) > 600:
+                return
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            self._print(f"Could not read the rejection file: {e}", "warn")
+            return
+        if startup and payload.get("rejoin") is not True:
+            return
+        try: os.remove(path)
+        except OSError: pass
+
+        if payload.get("schema") != 1:
+            return
+        server = payload.get("server") or {}
+        if server.get("host") and server.get("host") != host:
+            # Refused on a join made inside the game (TavernEssentials'
+            # board): recover for that server and join it instead.
+            relaunch = lambda: self._rejoin(server["host"], server.get("game_port"))
+        elif relaunch is None:
+            return
+        missing = payload.get("missing") or []
+        if not missing:
+            return
+        self.after(0, lambda: self._offer_rejection_recovery(payload, relaunch))
+
+    def _rejoin(self, host, port):
+        """Joins host:port as if picked from a server list."""
+        self.v_ip.set(host)
+        if port:
+            self.v_port.set(str(port))
+        self._save()
+        self._do_launch(password=None)
+
+    def _offer_rejection_recovery(self, payload, relaunch):
+        missing = payload.get("missing") or []
+        names = "\n".join(f"  • {m['id']} {m['version']}" for m in missing)
+        server = payload.get("server_name") or "That server"
+        # rejoin: the player already said yes in the game.
+        if payload.get("rejoin") is not True and not quick_join_on() and not messagebox.askyesno("Mods needed to rejoin",
+                f"{server} rejected the join because these mods didn't "
+                f"match:\n\n{names}\n\nInstall the exact versions it needs "
+                f"and try rejoining?", parent=self):
+            return
+        # The game may have been relaunched while the question was open.
+        if not confirm_while_game_running(self, self._game_is_running,
+                                          "Installing the missing mods"):
+            return
+
+        exe = self.v_exe.get().strip()
+        game_dir = os.path.dirname(exe)
+        self._action_btn.config(state="disabled")
+        self._print("Recovering the missing mods…", "warn")
+
+        def recover():
+            repo_bases = mods.list_repos(load_cfg())
+            index = mods.fetch_indexes(repo_bases)
+            roots, dependencies = mods.resolve_missing_mods(missing, index, repo_bases)
+            mods.install_mod_set(game_dir, dependencies + roots, CLIENT_TARGET,
+                                 lambda m: self._print(m, "dim"))
+
+        run_bg(self, recover, lambda _r: self._recovery_done(relaunch),
+               self._recovery_failed)
+
+    def _recovery_failed(self, err):
+        self._action_btn.config(state="normal")
+        messagebox.showerror("Recovery failed", str(err), parent=self)
+
+    def _recovery_done(self, relaunch):
+        self._action_btn.config(state="normal")
+        self._print("Recovered the missing mods, rejoining…", "ok")
+        self._rejoining = True
+        relaunch()
 
     def _do_launch_headless(self):
         """Same launch as _do_launch, minus the port-1762 handshake entirely —
         for servers hosted directly via the game itself with no auth gate.
         user_id has no server to come from here, so it's derived locally
         instead (see _headless_user_id); everything after that point is
-        identical to the official flow."""
+        identical to the official flow, mod sync included: TavernLib checks
+        parity at join, not in the auth service."""
         exe      = self.v_exe.get().strip()
         username = self.v_username.get().strip()
         platform = self.v_platform.get()
         platform = PLATFORM_DISPLAY_TO_BACKEND.get(platform, platform)
-        ip       = self.v_ip.get().strip()
+        ip       = self._take_host()
         host     = ip if ip else "127.0.0.1"
 
         if not exe or not os.path.isfile(exe):
@@ -1100,45 +1545,11 @@ class ClientLauncher(tk.Tk):
         cfg["recent_servers"] = recent[:20]
         save_cfg(cfg)
 
-        access, refresh, identity = build_tokens(user_id, username)
-        args = [exe, "/force_offline",
-                "/access_token", access, "/refresh_token", refresh,
-                "/identity_token", identity, "/join_local_server"]
-
-        if platform in ("none", "fly"):
-            args.insert(-1, "/fly")
-        elif platform:
-            args[-1:] = ["/vrmode", platform, "/join_local_server"]
-        if ip:
-            args += ["/dev_server_ip", _resolve_ip_for_game(ip)]
-        args += ["/dev_server_port", str(_valid_port(self.v_port.get()))]
-        if self.v_debug_helper.get():
-            args.append("/debug_helper")
-
-        self._print(f"Launching on {platform or 'default'}…", "warn")
-        try:
-            run_before_launch_hooks(host, exe, self._print)
-            proc = subprocess.Popen(args, cwd=os.path.dirname(exe),
-                                    **self._popen_console_kwargs())
-            self._print(f"Game running (PID {proc.pid})", "ok")
-        except Exception as e:
-            self._print(f"Launch failed: {e}", "err")
-        self._action_btn.config(state="normal")
-
-    def _refresh_menu_btn(self):
-        """Shows Main Menu button only when TavernEssentials is installed for the selected game,
-        since that's what fills the main menu's server boards. Runs from _refresh_mods_alert,
-        so it updates on startup, when the game path changes, and after the Mods window installs
-        something or closes."""
-        exe = self.v_exe.get().strip()
-        game_dir = os.path.dirname(exe)
-        show = bool(exe) and os.path.isfile(exe) and _tavernessentials_installed(game_dir)
-        packed = self._menu_btn.winfo_manager() == "pack"
-        if show and not packed:
-            self._menu_btn.pack(side="left", fill="x", expand=True, padx=(4, 0),
-                                after=self._action_btn)
-        elif not show and packed:
-            self._menu_btn.pack_forget()
+        # What the game connects to, and so what a rejection records.
+        resolved_host = _resolve_ip_for_game(host)
+        self._reconcile_mods(resolved_host, exe, lambda installed: self._launch_game(
+            exe, ip, resolved_host, platform, username, user_id, "",
+            self._do_launch_headless, installed=installed, kind="headless", label=host))
 
     def _do_launch_menu(self):
         """Launches the game into its main menu instead of a server.
@@ -1183,10 +1594,72 @@ class ClientLauncher(tk.Tk):
         if self.v_debug_helper.get():
             args.append("/debug_helper")
 
+        _delete_last_rejection_file()
         self._print(f"Launching main menu on {platform or 'default'}...", "warn")
+        proc = self.spawn_game("menu", args, label="Main menu", what="Menu")
+        if proc:
+            # A join from the menu (TavernEssentials' board) can be refused over mods.
+            threading.Thread(target=self._watch_for_rejection,
+                             args=(proc, None, None), daemon=True).start()
+
+    def spawn_game(self, kind, argv, host=None, port=None, label=None, what="Game"):
+        """Starts the game from argv (argv[0] is the exe) and returns the
+        process, or None if it didn't start. Every launch goes through here
+        so launch hooks see it; an addon that starts the game itself should
+        call this too, with its own kind (e.g. "solo")."""
+        platform = self.v_platform.get().strip()
+        ctx = LaunchContext(kind, argv, host=host, port=port, label=label,
+                            user=self.v_username.get().strip(),
+                            platform=PLATFORM_DISPLAY_TO_BACKEND.get(platform, platform))
+        if kind in ("join", "headless"):
+            run_before_launch_hooks(host, argv[0], self._print)
+        run_launch_hooks("before", ctx, self._print)
+        if ctx.cancelled:
+            self._print(f"Launch stopped: {ctx.cancelled}", "warn")
+            return None
         try:
-            proc = subprocess.Popen(args, cwd=os.path.dirname(exe),
-                                    **self._popen_console_kwargs())
-            self._print(f"Menu running (PID {proc.pid})", "ok")
+            # Whether MelonLoader's own console window shows up is controlled
+            # by the Show MelonLoader toggle: hiding it means redirecting the
+            # child's std handles at creation time (which is what makes it
+            # skip AllocConsole); showing it means leaving them alone.
+            ctx.proc = subprocess.Popen(ctx.argv, cwd=os.path.dirname(ctx.argv[0]),
+                                        **self._popen_console_kwargs())
         except Exception as e:
-            self._print(f"Menu launch failed: {e}", "err")
+            self._print(f"{'Launch' if what == 'Game' else what + ' launch'} failed: {e}", "err")
+            return None
+        self._game_procs.append(ctx.proc)
+        self._print(f"{what} running (PID {ctx.proc.pid})", "ok")
+        run_launch_hooks("after", ctx, self._print)
+        return ctx.proc
+
+
+CLIENT_TARGET = "client_windows"
+
+
+def _enabled_mods(game_dir):
+    """What the game loads: the mod list and the parity check."""
+    return [m for m in mods.list_installed_mods(game_dir)
+            if m.get("enabled") and mods.has_target(m, CLIENT_TARGET)]
+
+
+def _tavernessentials_installed(game_dir):
+    """An enabled TavernEssentials.dll, loose in Mods/ or in an enabled mod's
+    .client_windows/, whatever its id."""
+    mods_dir = os.path.join(game_dir, "Mods")
+    try:
+        entries = os.listdir(mods_dir)
+    except OSError:
+        return False
+    for name in entries:
+        full = os.path.join(mods_dir, name)
+        if name.lower() == "tavernessentials.dll" and os.path.isfile(full):
+            return True
+        if (os.path.isdir(full) and not name.startswith((".", "~"))
+                and os.path.isfile(os.path.join(full, "manifest.json"))):
+            try:
+                build = os.path.join(full, "." + CLIENT_TARGET)
+                if any(f.lower() == "tavernessentials.dll" for f in os.listdir(build)):
+                    return True
+            except OSError:
+                pass
+    return False

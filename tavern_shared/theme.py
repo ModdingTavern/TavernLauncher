@@ -74,9 +74,13 @@ def _btn(parent, text, cmd, style="normal", **kw):
         "danger":  ("#3d1010","#e88080","#5a1818","#ffaaaa"),
         "success": ("#1a3d1e","#a8d8a0","#2a5e2e","#c8f0c0"),
         "dim":     (SURF,     MUTED,  SURF2,   PARCH),
+        # as the Discord and Token buttons in the launcher header
+        "badge":   (SURF2,    AMBER,  AMBERDIM, "#ffd080"),
     }[style]
     return tk.Button(parent, text=text, bg=colors[0], fg=colors[1],
                      activebackground=colors[2], activeforeground=colors[3],
+                     # Tk's default is nearly invisible on this palette.
+                     disabledforeground=MUTED,
                      relief="flat", bd=0, cursor="hand2", command=cmd, **kw)
 
 
@@ -166,7 +170,8 @@ def _mk_scrollbar(parent, command, orient="vertical"):
     return sb
 
 
-def _mk_tree(parent, cols, widths, height=8, hscroll=False):
+def _mk_tree(parent, cols, widths, height=8, hscroll=False, icon_width=0):
+    """icon_width > 0 adds a first column that shows each row's image."""
     style = ttk.Style()
     style.configure("Tav.Treeview", background=SURF, fieldbackground=SURF,
                     foreground=PARCH, rowheight=26, borderwidth=0)
@@ -175,6 +180,12 @@ def _mk_tree(parent, cols, widths, height=8, hscroll=False):
     style.map("Tav.Treeview",
               background=[("selected",AMBERDIM)],
               foreground=[("selected","#ffd080")])
+    # Rows are flat: no indent, expand arrow or focus box, which pushed an icon out of its column.
+    # The first column shows a row's text (a star, say) and then its image.
+    style.configure("Tav.Treeview", indent=0)
+    style.layout("Tav.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+        ("Treeitem.text", {"side": "left", "sticky": ""}),
+        ("Treeitem.image", {"side": "left", "sticky": ""})]})])
     f = tk.Frame(parent, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
     f.pack(fill="both", expand=True)
 
@@ -189,8 +200,10 @@ def _mk_tree(parent, cols, widths, height=8, hscroll=False):
     body = tk.Frame(f, bg=SURF)
     body.pack(fill="both", expand=True, padx=2, pady=2)
 
-    tree = ttk.Treeview(body, columns=cols, show="headings",
+    tree = ttk.Treeview(body, columns=cols, show="tree headings" if icon_width else "headings",
                         selectmode="browse", height=height, style="Tav.Treeview")
+    if icon_width:
+        tree.column("#0", width=icon_width, minwidth=icon_width, stretch=False, anchor="center")
     for col, w in zip(cols, widths):
         tree.heading(col, text=col.replace("_"," ").title())
         # With a horizontal scrollbar, columns should keep their exact width
@@ -207,3 +220,91 @@ def _mk_tree(parent, cols, widths, height=8, hscroll=False):
         tree.config(xscrollcommand=hsb.set)
     return tree
 
+
+def _window_header(parent, title, subtitle=None):
+    """A dialog's title strip, returned for buttons to pack into."""
+    h = tk.Frame(parent, bg=SURF, height=44)
+    h.pack(fill="x"); h.pack_propagate(False)
+    tk.Label(h, text=title, bg=SURF, fg=AMBER,
+             font=("Georgia",12,"bold")).pack(side="left", padx=16, pady=8)
+    if subtitle:
+        tk.Label(h, text=subtitle, bg=SURF, fg=MUTED,
+                 font=("Segoe UI",9)).pack(side="left", pady=8)
+    tk.Frame(parent, bg=BORDER, height=1).pack(fill="x")
+    return h
+
+
+def _scroll_stack(parent):
+    """A scrolling frame to pack rows into, for lists a Treeview can't draw."""
+    frame = tk.Frame(parent, bg=BG)
+    frame.pack(fill="both", expand=True)
+    canvas = tk.Canvas(frame, bg=BG, highlightthickness=0)
+    vsb = _mk_scrollbar(frame, canvas.yview)
+    vsb.pack(side="right", fill="y")
+    canvas.config(yscrollcommand=vsb.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    inner = tk.Frame(canvas, bg=BG)
+    window = canvas.create_window((0, 0), window=inner, anchor="nw")
+    inner.bind("<Configure>",
+               lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.bind("<Configure>", lambda e: canvas.itemconfig(window, width=e.width))
+    _wheel_scrolls(canvas, inner)
+    return inner
+
+
+# Widgets whose own class bindings already scroll them on the wheel.
+_NATIVE_WHEEL = ("Text", "Listbox", "Treeview")
+
+
+def _wheel_steps(event):
+    """Units to scroll for one wheel event: Windows' delta is a multiple of
+    120 (less from some touchpads, still one step); X11 sends buttons 4/5."""
+    if getattr(event, "num", None) == 4:
+        return -1
+    if getattr(event, "num", None) == 5:
+        return 1
+    return int(-event.delta / 120) or (-1 if event.delta > 0 else 1)
+
+
+def _wheel_scroll(event, start=None):
+    """Scrolls the innermost area under the pointer that can scroll. Tk
+    sends the wheel to the widget under the pointer, and a row's labels and
+    buttons sit on top of its canvas, so this walks up from that widget
+    (or from `start`)."""
+    w = start if start is not None else event.widget
+    if isinstance(w, str):   # Tk-internal, e.g. a combobox's dropdown list
+        return
+    steps = _wheel_steps(event)
+    while w is not None:
+        inner = getattr(w, "_tav_wheel_inner", None)
+        try:
+            if inner is not None:
+                # Or a short list scrolls off into empty space.
+                if inner.winfo_height() > w.winfo_height():
+                    w.yview_scroll(steps, "units")
+                    return
+            elif w.winfo_class() == "TCombobox":
+                return       # its own binding stepped the value
+            elif w.winfo_class() in _NATIVE_WHEEL and tuple(w.yview()) != (0.0, 1.0):
+                return       # it scrolled itself
+        except tk.TclError:
+            return
+        w = w.master
+
+
+def _wheel_scrolls(canvas, inner):
+    """Makes the wheel scroll `canvas` anywhere over `inner`, the frame it
+    scrolls, rows added later included. One handler on the "all" tag looks
+    up the area under the pointer (_wheel_scroll), so in nested lists the
+    one the pointer is over scrolls. Don't bind_all the wheel anywhere
+    else: without add="+" that replaces this handler app-wide."""
+    canvas._tav_wheel_inner = inner
+    root = canvas._root()
+    if not getattr(root, "_tav_wheel_bound", False):
+        root._tav_wheel_bound = True
+        root.bind_all("<MouseWheel>", _wheel_scroll, add="+")
+        # Only X11 sends the wheel as buttons; Tk 8.6 on Windows reports a
+        # mouse's back/forward side buttons as 4/5.
+        if root.tk.call("tk", "windowingsystem") == "x11":
+            root.bind_all("<Button-4>", _wheel_scroll, add="+")
+            root.bind_all("<Button-5>", _wheel_scroll, add="+")

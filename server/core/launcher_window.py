@@ -21,16 +21,19 @@ from tavern_shared.theme import (
 )
 from tavern_shared.window_chrome import _start_hidden, _finish_dark_window, _set_window_icon, _header_crop_box
 from tavern_shared.help_pane import attach_help_tab
+from tavern_shared.screen_fit import ScreenFit
 from tavern_shared.assets import _HEADER_BANNER_IMG
 try:
     from PIL import Image as _PILImage, ImageTk as _PILImageTk, ImageEnhance as _PILImageEnhance
 except ImportError:
     pass
 from tavern_shared.log_tailer import GameLogTailer
-from tavern_shared.mod_install import _melonloader_installed, _mods_need_attention
-from tavern_shared.patch import _patch_source_path, _patch_is_applied, apply_patch
-from tavern_shared.mods_window import ModsWindow
+from tavern_shared.game_guard import game_is_running
+from tavern_shared import mods
+from tavern_shared.launcher_common import LauncherCommon
 from tavern_shared.log_archive import archive_log_now, should_auto_archive
+from tavern_shared.ws_console_client import WsConsoleClient
+from tavern_shared.app_ready import run_app_ready
 
 from server.core.data_store import (
     load_cfg, save_cfg, CONFIG_FILE, GAME_LOG_PATH, DISCORD_URL,
@@ -41,8 +44,10 @@ from server.core.server_backup import backup_due, create_backup, prune_backups
 from tavern_shared.flashing import start_flashing_button
 from server.core.auth_service import (
     start_auth_service, AUTH_PORT, build_console_token, build_server_tokens,
+    invalidate_mods_snapshot,
 )
 from server.core.console_window import ConsoleWindow
+from server.core.server_process import remember, forget, left_running, console_port_free
 from server.core.tickets_window import TicketsWindow
 from server.core.player_manager import PlayerManagerWindow
 from server.core.server_settings import ServerSettingsWindow
@@ -53,7 +58,9 @@ try:
 except ImportError:
     _updater = None
 
-class ServerLauncher(tk.Tk):
+class ServerLauncher(LauncherCommon, tk.Tk):
+    MOD_TARGET = "server"
+
     def __init__(self):
         super().__init__()
         _start_hidden(self)
@@ -78,38 +85,47 @@ class ServerLauncher(tk.Tk):
         self._auth_on  = False
         self._tailer   = None
         self._mgr_win  = None
-        self._mods_win = None
         self._sett_win = None
         self._console_win = None
         self._tickets_win = None
-        self._mods_animating  = False
-        self._mods_anim_job   = None
-        self._mods_anim_phase = 0
-        self._patch_animating  = False
-        self._patch_anim_job   = None
-        self._patch_anim_phase = 0
-        self._exe_check_job   = None
+        self._served_game_dir = None   # read by the auth service's threads
+        self._starting = False
         self._build_ui()
         self._load()
         self._start_log_tailer()
         self._start_auto_archive_check()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        # Same reasoning as the client launcher — fit_w used to be a
-        # hardcoded guess that went stale every time a row gained another
-        # button/checkbox; measuring it the same way fit_h already was is
-        # what actually keeps this correct going forward.
-        self.update_idletasks()
-        fit_w = max(560, self.winfo_reqwidth())
-        fit_h = self.winfo_reqheight()
-        self.geometry(f"{fit_w}x{fit_h}")
-        self.minsize(fit_w, fit_h)
         _finish_dark_window(self)
         attach_help_tab(self)
+        run_app_ready(self, self._print)
+        self.after(0, self._adopt_left_running)
+
+    def _adopt_left_running(self):
+        """A server the last launcher started and never stopped gets its
+        login service back and is stopped like any other."""
+        proc = left_running()
+        if not proc:
+            return
+        self._proc = proc
+        if not self._auth_on:
+            start_auth_service(self._print)
+            self._auth_on = True
+        self._set_running(True)
+        self._print(f"The server from last time is still running (PID {proc.pid}). "
+                    "This launcher has taken it back over.", "ok")
+        self._schedule_auto_reboot()
+        self._schedule_backups()
+
+    def deiconify(self):
+        self._screen_fit.fit_once()
+        super().deiconify()
 
     def _build_ui(self):
+        self._screen_fit = ScreenFit(self, BG, min_open_width=560)
+        body = self._screen_fit.body
         self._header()
-        _section_label(self, "Path to 'A Township Tale.exe'")
-        pf = _field(self)
+        _section_label(body, "Path to 'A Township Tale.exe'")
+        pf = _field(body)
         self.v_exe = tk.StringVar()
         self.v_exe.trace_add("write", self._on_exe_changed)
         tk.Entry(pf, textvariable=self.v_exe, bg=SURF, fg=PARCH,
@@ -117,29 +133,24 @@ class ServerLauncher(tk.Tk):
                  bd=6).pack(side="left", fill="x", expand=True)
         _btn(pf, "Browse", self._browse, font=("Segoe UI",9),
              padx=10, pady=6).pack(side="right")
-        btn_row_mods = tk.Frame(self, bg=BG)
+        btn_row_mods = tk.Frame(body, bg=BG)
         btn_row_mods.pack(fill="x", padx=20, pady=(4,0))
-        self._patch_btn = _btn(btn_row_mods, "🩹 Patch", self._on_patch_click,
-             font=("Segoe UI",9), pady=5, padx=10)
-        self._patch_btn.pack(side="left")
-        self._mods_btn = _btn(btn_row_mods, "🧪 Mods", self._open_mods,
-             font=("Segoe UI",9), pady=5, padx=10)
-        self._mods_btn.pack(side="left", padx=(6,0))
-        _section_label(self, "GAME PORT")
-        pf2 = _field(self)
+        self._build_mod_buttons(btn_row_mods)
+        _section_label(body, "GAME PORT")
+        pf2 = _field(body)
         self.v_port = tk.StringVar(value="1757")
         tk.Entry(pf2, textvariable=self.v_port, bg=SURF, fg=PARCH,
                  insertbackground=AMBER, relief="flat", font=("Consolas",10), bd=6).pack(fill="x")
-        _hint(self, "Forward 1757–1762 (UDP+TCP) for remote players.")
-        _divider(self)
+        _hint(body, "Forward 1757–1762 (UDP+TCP) for remote players.")
+        _divider(body)
         self._sv_name_var = tk.StringVar(value="—")
-        nf = tk.Frame(self, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
+        nf = tk.Frame(body, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
         nf.pack(fill="x", padx=20, pady=(0,4))
         tk.Label(nf, text="SERVER NAME", bg=SURF, fg=MUTED,
                  font=("Segoe UI",8,"bold")).pack(side="left", padx=10, pady=6)
         tk.Label(nf, textvariable=self._sv_name_var, bg=SURF, fg=AMBER,
                  font=("Georgia",11,"bold")).pack(side="left", padx=4, pady=6)
-        tr = tk.Frame(self, bg=BG)
+        tr = tk.Frame(body, bg=BG)
         tr.pack(fill="x", padx=20, pady=(4,4))
         _btn(tr, "⚙ Settings", self._open_settings, font=("Segoe UI",9),
              pady=7, padx=12).pack(side="left")
@@ -159,8 +170,8 @@ class ServerLauncher(tk.Tk):
              pady=7, padx=12).pack(side="left", padx=6)
         _btn(tr, "📁 Saves",    self._open_saves,    font=("Segoe UI",9),
              pady=7, padx=12).pack(side="right")
-        _divider(self)
-        sf = tk.Frame(self, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
+        _divider(body)
+        sf = tk.Frame(body, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
         sf.pack(fill="x", padx=20, pady=(0,6))
         self._dot = tk.Canvas(sf, width=10, height=10, bg=SURF, highlightthickness=0)
         self._dot.pack(side="left", padx=(10,6), pady=8)
@@ -171,7 +182,7 @@ class ServerLauncher(tk.Tk):
         self._pid_var = tk.StringVar()
         tk.Label(sf, textvariable=self._pid_var, bg=SURF, fg=AMBERDIM,
                  font=MONO).pack(side="right", padx=10)
-        bf = tk.Frame(self, bg=BG)
+        bf = tk.Frame(body, bg=BG)
         bf.pack(fill="x", padx=20, pady=(0,6))
         self._btn_start = _btn(bf, "⚔   Open Server", self._start, "success",
                                font=("Georgia",12,"bold"), pady=12)
@@ -180,14 +191,14 @@ class ServerLauncher(tk.Tk):
                               font=("Georgia",12,"bold"), pady=12)
         self._btn_stop.pack(fill="x")
         self._btn_stop.config(state="disabled")
-        log_header = tk.Frame(self, bg=BG)
+        log_header = tk.Frame(body, bg=BG)
         log_header.pack(fill="x")
         tk.Label(log_header, text="SERVER LOG", bg=BG, fg=MUTED,
                  font=("Georgia",8,"bold")).pack(side="left", padx=22, pady=(7,3))
         self._archive_log_btn = _btn(log_header, "🗄 Archive Log", self._on_archive_log_click,
              font=("Segoe UI",7), pady=2, padx=6)
         self._archive_log_btn.pack(side="right", padx=(0,20))
-        lf = tk.Frame(self, bg=BG)
+        lf = tk.Frame(body, bg=BG)
         lf.pack(fill="both", expand=True, padx=20, pady=(0,8))
         lb = tk.Frame(lf, bg=SURF, highlightbackground=BORDER, highlightthickness=1)
         lb.pack(fill="both", expand=True)
@@ -205,7 +216,8 @@ class ServerLauncher(tk.Tk):
 
         # ── Enhanced Debugging / Show MelonLoader toggles ────────────────────
         df = tk.Frame(self, bg=BG)
-        df.pack(side="bottom", fill="x", padx=14, pady=(0,6))
+        df.pack(side="bottom", fill="x", padx=14, pady=(0,6), before=self._screen_fit.shell)
+        self._screen_fit.set_parts(df, self.log)
         self.v_debug_helper = tk.BooleanVar(value=False)
         tk.Checkbutton(df, text="Enhanced Debugging", variable=self.v_debug_helper,
                        command=self._save, bg=BG, fg=MUTED, selectcolor=SURF,
@@ -249,7 +261,8 @@ class ServerLauncher(tk.Tk):
         self._addons_btn.pack(side="right", padx=(0,6))
 
     def _header(self):
-        h = tk.Frame(self, bg=SURF, height=64)
+        body = self._screen_fit.body
+        h = tk.Frame(body, bg=SURF, height=64)
         h.pack(fill="x"); h.pack_propagate(False)
 
         canvas = tk.Canvas(h, bg=SURF, highlightthickness=0, bd=0)
@@ -276,7 +289,7 @@ class ServerLauncher(tk.Tk):
                              activebackground=AMBERDIM, activeforeground="#ffd080",
                              relief="flat", bd=0, cursor="hand2",
                              font=("Segoe UI",9), padx=10, pady=4,
-                             command=getattr(self, b["command_attr"]))
+                             command=self._header_command(b))
             item = canvas.create_window(0, 32, anchor="e", window=btn)
             self._header_widgets[b["key"]] = btn
             self._header_items[b["key"]] = item
@@ -289,7 +302,18 @@ class ServerLauncher(tk.Tk):
                 self._copy_token_btn_item = item
 
         canvas.bind("<Configure>", self._on_header_resize)
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x")
+        tk.Frame(body, bg=BORDER, height=1).pack(fill="x")
+
+    def _header_command(self, b):
+        if b.get("command") is None:
+            return getattr(self, b["command_attr"])
+
+        def run():
+            try:
+                b["command"](self)
+            except Exception as e:
+                self._print(f"[{b['key']}] {e}", "err")
+        return run
 
     def _open_discord(self):
         webbrowser.open(DISCORD_URL)
@@ -355,6 +379,7 @@ class ServerLauncher(tk.Tk):
         # Update check runs a couple seconds after startup, off the UI
         # thread, so it never delays the window actually appearing.
         self.after(2000, self._check_for_launcher_update)
+        self.after(1200, lambda: self._report_partial_update(_updater))
 
     def _check_for_launcher_update(self):
         if _updater is None:
@@ -380,7 +405,7 @@ class ServerLauncher(tk.Tk):
                 # on success — if we get here at all, something went wrong
                 # after the point of no return.
             except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Update failed",
+                self.after(0, lambda e=e: messagebox.showerror("Update failed",
                     f"Couldn't apply the update:\n{e}\n\n"
                     "The current version is unaffected — nothing was replaced.", parent=self))
         threading.Thread(target=worker, daemon=True).start()
@@ -463,15 +488,55 @@ class ServerLauncher(tk.Tk):
             self._console_win.lift(); return
         self._console_win = ConsoleWindow(self)
 
-    def _open_mods(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Game not found",
-                "Please set the path to 'A Township Tale.exe' above first.", parent=self)
+    def _mod_manager_kwargs(self):
+        return {"server_scene": self._server_scene,
+                "is_game_running": lambda: game_is_running(self._proc)}
+
+    def _server_scene(self):
+        """Tutorial wins over quest, as in the launch arguments and TavernLib."""
+        if self.v_tutorial_scene.get():
+            return "tutorial"
+        return "quest" if self.v_quest_scene.get() else "normal"
+
+    def _warn_mods_outside_scene(self, game_dir):
+        """A warning, not a block: the operator may know better than a manifest."""
+        scene = self._server_scene()
+        try:
+            installed = mods.list_installed_mods(game_dir)
+        except Exception:
             return
-        if self._mods_win and self._mods_win.winfo_exists():
-            self._mods_win.lift(); return
-        self._mods_win = ModsWindow(self, exe, on_status_change=self._refresh_mods_alert)
+        for rec in installed:
+            if not rec.get("enabled") or not mods.has_target(rec, "server"):
+                continue
+            try:
+                scenes = mods.mod_scenes(rec)
+            except mods.ModManagerError:
+                continue
+            if not mods.runs_in_scene(scenes, scene):
+                self._print(f"{rec.get('name', rec['id'])} says it works in the "
+                            f"{', '.join(scenes)} scene{'s' if len(scenes) > 1 else ''}, "
+                            f"not the {scene} scene this server is starting in.", "warn")
+
+    def _mods_written(self):
+        """The handshake reads Mods/ live, but a running session loaded its
+        mods at startup, and nothing here can restart it safely."""
+        invalidate_mods_snapshot()
+        if game_is_running(self._proc):
+            self._print("Mods changed while the server is running. Restart it soon: "
+                        "joining players are matched against the new set already.",
+                        "warn")
+
+    def _refresh_mod_metadata(self, game_dir):
+        """On a thread at start, as TavernLib's reconcile does on a headless one."""
+        try:
+            changed = mods.refresh_metadata(game_dir, mods.list_repos(load_cfg()), "server")
+        except Exception as e:
+            self._print(f"Couldn't check installed mods against their sources: {e}", "warn")
+            return
+        if changed:
+            invalidate_mods_snapshot()
+            self._print(f"Updated {', '.join(changed)}: its source changed whether "
+                        f"players need it or the scenes it supports.", "dim")
 
     def _open_addons(self):
         from server.core import addon_loader
@@ -481,134 +546,6 @@ class ServerLauncher(tk.Tk):
     def _current_game_dir(self):
         exe = self.v_exe.get().strip()
         return os.path.dirname(exe) if exe and os.path.isfile(exe) else None
-
-    # ── Patch / Mods buttons (same mechanism as the client launcher) ────────
-
-    def _on_exe_changed(self, *_):
-        if self._exe_check_job:
-            try: self.after_cancel(self._exe_check_job)
-            except Exception: pass
-        self._exe_check_job = self.after(800, self._refresh_tool_states)
-
-    def _refresh_tool_states(self):
-        """Enables/disables the Patch and Mods buttons based on whether a
-        valid game exe is selected, then separately refreshes each button's
-        own flashing-alert condition. State is only ever touched here, and
-        the animation loops below only ever touch bg/fg — kept deliberately
-        separate so neither path can clobber the other."""
-        exe = self.v_exe.get().strip()
-        valid = bool(exe and os.path.isfile(exe))
-        state = "normal" if valid else "disabled"
-        try: self._patch_btn.config(state=state)
-        except Exception: pass
-        try: self._mods_btn.config(state=state)
-        except Exception: pass
-        self._refresh_mods_alert()
-        self._refresh_patch_alert(exe)
-
-    def _refresh_mods_alert(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            self._set_mods_alert(False)
-            return
-        game_dir = os.path.dirname(exe)
-        def worker():
-            try:
-                need = _mods_need_attention(game_dir)
-            except Exception:
-                need = False
-            self.after(0, lambda: self._set_mods_alert(need))
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _set_mods_alert(self, needed):
-        if needed: self._start_mods_animation()
-        else:      self._stop_mods_animation()
-
-    def _start_mods_animation(self):
-        if self._mods_animating: return
-        self._mods_animating = True
-        self._mods_anim_phase = 0
-        self._animate_mods_btn()
-
-    def _animate_mods_btn(self):
-        if not self._mods_animating: return
-        bg, fg = (SURF2, AMBER) if self._mods_anim_phase % 2 == 0 else ("#5a3d0e", "#ffd080")
-        try: self._mods_btn.config(bg=bg, fg=fg)
-        except Exception: return
-        self._mods_anim_phase += 1
-        self._mods_anim_job = self.after(450, self._animate_mods_btn)
-
-    def _stop_mods_animation(self):
-        self._mods_animating = False
-        if self._mods_anim_job:
-            try: self.after_cancel(self._mods_anim_job)
-            except Exception: pass
-            self._mods_anim_job = None
-        try: self._mods_btn.config(bg=SURF2, fg=PARCH)
-        except Exception: pass
-
-    def _refresh_patch_alert(self, exe):
-        """Flash the Patch button only while the patch DLL is actually
-        present AND not already applied — a real on-disk check, so it
-        correctly reflects reality even if the client launcher already did
-        this for the same game (both point at the same target files)."""
-        if not exe or not os.path.isfile(exe):
-            self._stop_patch_animation()
-            return
-        def worker():
-            try:
-                need = os.path.isfile(_patch_source_path()) and not _patch_is_applied(exe)
-            except Exception:
-                need = False
-            self.after(0, lambda: self._start_patch_animation() if need else self._stop_patch_animation())
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _start_patch_animation(self):
-        if self._patch_animating: return
-        self._patch_animating = True
-        self._patch_anim_phase = 0
-        self._animate_patch_btn()
-
-    def _animate_patch_btn(self):
-        if not self._patch_animating: return
-        bg, fg = ("#1a3d2a", "#80d8aa") if self._patch_anim_phase % 2 == 0 else ("#0d2419", "#50aa7a")
-        try: self._patch_btn.config(bg=bg, fg=fg)
-        except Exception: return
-        self._patch_anim_phase += 1
-        self._patch_anim_job = self.after(450, self._animate_patch_btn)
-
-    def _stop_patch_animation(self):
-        self._patch_animating = False
-        if self._patch_anim_job:
-            try: self.after_cancel(self._patch_anim_job)
-            except Exception: pass
-            self._patch_anim_job = None
-        try: self._patch_btn.config(bg=SURF2, fg=PARCH)
-        except Exception: pass
-
-    def _on_patch_click(self):
-        exe = self.v_exe.get().strip()
-        if not exe or not os.path.isfile(exe):
-            messagebox.showerror("Game not found",
-                "Please set the path to 'A Township Tale.exe' above first.", parent=self)
-            return
-
-        def worker():
-            try:
-                result = apply_patch(exe)
-                messages = {
-                    "downloaded": "Downloaded the latest Tavern patch from GitHub and applied it.",
-                    "bundled": "Couldn't reach GitHub, so the version bundled with this "
-                               "launcher was applied instead.",
-                    "current": "Already up to date — no changes were needed.",
-                }
-                msg = messages.get(result, "Root.Township.dll has been replaced with the Tavern patch.")
-                self.after(0, lambda: (
-                    messagebox.showinfo("Patch applied", msg, parent=self),
-                    self._refresh_patch_alert(exe)))
-            except RuntimeError as e:
-                self.after(0, lambda err=str(e): messagebox.showerror("Patch failed", err, parent=self))
-        threading.Thread(target=worker, daemon=True).start()
 
     def _open_saves(self):
         try: os.makedirs(PLAYERS_SAVE, exist_ok=True); os.startfile(PLAYERS_SAVE)
@@ -673,20 +610,9 @@ class ServerLauncher(tk.Tk):
                     self._print(f"Log archived to {result2}", "ok")
                 else:
                     self._print(f"Couldn't archive log even after stopping the server: {result2}", "err")
-                self._start()
+                self._start_when_console_free()
 
-            # _stop() clears self._proc right away, so grab it first.
-            proc_to_wait = self._proc
-            self._stop(reboot=False)
-
-            def wait_for_exit_then_archive():
-                if proc_to_wait is not None:
-                    try:
-                        proc_to_wait.wait(timeout=5)
-                    except Exception:
-                        pass
-                self.after(500, do_archive_then_restart)
-            threading.Thread(target=wait_for_exit_then_archive, daemon=True).start()
+            self._stop(then=lambda: self.after(500, do_archive_then_restart))
 
         self._archive_log_with_tailer_paused(after_pausing_tailer)
 
@@ -715,11 +641,24 @@ class ServerLauncher(tk.Tk):
         self.log.see("end"); self.log.config(state="disabled")
 
     def _start(self):
+        if getattr(self, "_stopping", False) or (self._proc and self._proc.poll() is None):
+            self._print("The server is still running.", "warn")
+            return
+        if not console_port_free():
+            self._print("Port 1760 is in use, so another server is still running on this PC. "
+                        "Close it first (Task Manager: A Township Tale).", "err")
+            return
         exe = self.v_exe.get().strip()
         if not exe or not os.path.isfile(exe):
             messagebox.showerror("Not found",
                 "Could not find the game.\nPlease browse first.", parent=self)
             return
+        # Greyed now, not by _set_running: the archive below takes a moment,
+        # and a second click meanwhile would launch a second server.
+        if self._starting:
+            return
+        self._starting = True
+        self._btn_start.config(state="disabled")
         # Archive the previous log before starting -- also covers auto-reboot,
         # since that calls _start() too.
         self._archive_log_with_tailer_paused(
@@ -730,7 +669,12 @@ class ServerLauncher(tk.Tk):
             self._print(f"Log archived to {result}", "ok")
         elif not locked and result != "No active log file found to archive.":
             self._print(f"Couldn't archive previous log: {result}", "err")
-        self._start_after_archive(exe)
+        try:
+            self._start_after_archive(exe)
+        finally:
+            self._starting = False
+            if not game_is_running(self._proc):    # a failed launch
+                self._btn_start.config(state="normal")
 
     def _start_after_archive(self, exe):
         try: port = int(self.v_port.get())
@@ -738,25 +682,34 @@ class ServerLauncher(tk.Tk):
         self._save()
         access, refresh, identity = build_server_tokens()
         console_token = build_console_token()
-        try:
-            with open(CONSOLE_TOKEN_FILE,"w") as f:
-                f.write(console_token)
-        except: pass
+        if console_token is None:
+            self._print("console_tokens.json can't be read, so console_token.txt was left as it was. "
+                        "The server refuses every console token until it reads.", "err")
+        else:
+            try:
+                with open(CONSOLE_TOKEN_FILE,"w") as f:
+                    f.write(console_token)
+            except: pass
+        self._served_game_dir = os.path.dirname(exe)
         if not self._auth_on:
-            start_auth_service(self._print)
+            start_auth_service(self._print, lambda: self._served_game_dir)
             self._auth_on = True
         args = [exe, "/force_offline",
                 "/access_token", access, "/refresh_token", refresh,
                 "/identity_token", identity]
         if not self.v_show_game.get():
             args += ["-batchmode", "-nographics"]
-        args += ["/fly", "/launcherauth", "/start_server", "-1", "false", str(port)]
+        # /tavernlauncher tells mods such as Canary which launcher version started the server
+        args += ["/fly", "/launcherauth", f"/tavernlauncher={APP_VERSION}", "/start_server", "-1", "false", str(port)]
         if self.v_debug_helper.get():
             args.append("/debug_helper")
         if self.v_tutorial_scene.get():
             args.append("/tutorialScene")
         elif self.v_quest_scene.get():
             args.append("/questScene")
+        self._warn_mods_outside_scene(os.path.dirname(exe))
+        threading.Thread(target=self._refresh_mod_metadata, args=(os.path.dirname(exe),),
+                         daemon=True).start()
         self._print(f"Opening server on port {port}…", "warn")
         try:
             # Whether MelonLoader's console shows up is controlled by the
@@ -768,9 +721,10 @@ class ServerLauncher(tk.Tk):
             self._proc = subprocess.Popen(args, cwd=os.path.dirname(exe), **kwargs)
         except Exception as e:
             self._print(f"Failed: {e}", "err"); return
+        remember(self._proc.pid, exe)
         self._set_running(True)
         self._print(f"Server running (PID {self._proc.pid})", "ok")
-        threading.Thread(target=self._watch, daemon=True).start()
+        threading.Thread(target=self._watch, args=(self._proc,), daemon=True).start()
         # Kill a still-pending reboot timer from before this start
         if getattr(self, "_reboot_after_id", None):
             self.after_cancel(self._reboot_after_id)
@@ -778,27 +732,110 @@ class ServerLauncher(tk.Tk):
         self._schedule_auto_reboot()
         self._schedule_backups()
 
-    def _watch(self):
+    def _watch(self, proc):
         time.sleep(8)
-        if self._proc and self._proc.poll() is None:
+        if proc is not self._proc or getattr(self, "_stopping", False):
+            return  # stopped on purpose meanwhile
+        if proc.poll() is None:
             self._print("Server ready. Players may connect.", "ok")
         else:
+            forget()
             self._print("Server exited unexpectedly.", "err")
             self.after(0, lambda: self._set_running(False))
 
-    def _stop(self, reboot=False):
-        # A manual stop
+    STOP_SAVE_TIMEOUT = 120
+    STOP_EXIT_TIMEOUT = 60
+
+    def _stop(self, reboot=False, then=None):
+        """Saves and quits the server through its console, waits for the
+        process to exit, and only kills it if it won't. A kill loses
+        everything since the last save. then() runs once it is gone;
+        reboot starts it again."""
         if getattr(self, "_reboot_after_id", None):
             self.after_cancel(self._reboot_after_id)
             self._reboot_after_id = None
         self._cancel_backups()
-        if self._proc:
-            try: self._proc.terminate(); self._print("Closing server…", "warn")
-            except Exception as e: self._print(f"Stop failed: {e}", "err")
-        self._set_running(False); self._proc = None
+        if getattr(self, "_stopping", False):
+            return
+        proc = self._proc
+        if not proc or proc.poll() is not None:
+            self._proc = None
+            self._set_running(False)
+            if then:
+                then()
+            return
+        self._stopping = True
+        self._status_var.set("Stopping…")
+        self._btn_start.config(state="disabled")
+        self._btn_stop.config(state="disabled")
+        self._print("Saving and closing the server…", "warn")
+        threading.Thread(target=self._stop_worker, args=(proc, reboot, then), daemon=True).start()
+
+    def _stop_worker(self, proc, reboot, then):
+        problem = self._quit_through_console()
+        if problem:
+            self._print(f"Couldn't ask the server to quit: {problem}", "err")
+        else:
+            try:
+                proc.wait(timeout=self.STOP_EXIT_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                self._print(f"The server didn't close within {self.STOP_EXIT_TIMEOUT} s.", "err")
+        if proc.poll() is None:
+            self._print("Forcing it closed. Anything since the last save is lost.", "err")
+            try:
+                proc.terminate()
+                proc.wait(timeout=15)
+            except Exception as e:
+                self._print(f"Stop failed: {e}", "err")
+        self.after(0, lambda: self._stopped(proc, reboot, then))
+
+    def _quit_through_console(self):
+        """None once quit was sent, else why it couldn't be. quit saves the
+        world on its own; save now first is there to report a failed save."""
+        try:
+            with open(CONSOLE_TOKEN_FILE) as f:
+                token = f.read().strip()
+        except Exception:
+            return "console_token.txt not found"
+        ws = WsConsoleClient()
+        ok, msg = ws.connect("127.0.0.1", token)
+        if not ok:
+            return f"the console isn't answering ({msg})"
+        try:
+            r = ws.request("save now", timeout=self.STOP_SAVE_TIMEOUT)
+            if r["error"]:
+                self._print(f"Save failed: {r['error']}. Quitting anyway, which saves too.", "warn")
+            else:
+                self._print("World saved.", "ok")
+            r = ws.request("quit", timeout=15)
+            if r["error"]:
+                self._print(f"quit answered: {r['error']}", "warn")
+            return None
+        finally:
+            ws.disconnect()
+
+    def _stopped(self, proc, reboot, then):
+        self._stopping = False
+        if self._proc is proc:
+            self._proc = None
+        forget()
+        self._set_running(False)
+        self._print("Server stopped.", "ok")
         if reboot:
-            self._print("Auto-reboot: restarting in 10 seconds…", "warn")
-            self.after(10000, self._start)
+            self._print("Auto-reboot: starting it again…", "warn")
+            self._start_when_console_free()
+        if then:
+            then()
+
+    def _start_when_console_free(self, tries=30):
+        """After a forced stop Windows can hold the console port a few
+        seconds more; wait up to 15 s for it rather than refuse."""
+        if tries <= 0 or console_port_free():
+            self._start()
+            return
+        if tries == 30:
+            self._print("Waiting for port 1760 to be released…", "dim")
+        self.after(500, lambda: self._start_when_console_free(tries - 1))
 
     def _schedule_auto_reboot(self):
         """Called once after server starts. Cancels any existing schedule,
@@ -898,10 +935,16 @@ class ServerLauncher(tk.Tk):
         self.after(0, _do)
 
     def _on_close(self):
+        if getattr(self, "_stopping", False):
+            self._print("Still closing the server…", "warn")
+            return
         if self._proc and self._proc.poll() is None:
             if messagebox.askyesno("Server running",
-                                   "Stop the server before closing?", parent=self):
-                self._stop()
+                    "The server is still running. Save and stop it, then close the launcher?\n\n"
+                    "No keeps the launcher open: nobody can log in to the server without it.",
+                    parent=self):
+                self._stop(then=self.destroy)
+            return
         self.destroy()
 
 

@@ -139,7 +139,8 @@ and click "+ Add" to lock in the ban.
 
 If you have enabled the whitelist functionality as mentioned above, nobody will be able to join your server unless they match an entry
 in your whitelist.
-Similar to the blacklist, you can whitelist a username or an IP.
+Similar to the blacklist, you can whitelist a username or an IP. An IP entry lets in every name from that address, so only add one
+for a place where you trust everyone (a VPN or a shared connection can put strangers behind the same IP).
 Optionally, you can also write a comment behind each entry so it's easier for you to remember who exactly a certain IP/Username is.
 
 #### Whitelist Applications
@@ -147,7 +148,8 @@ Optionally, you can also write a comment behind each entry so it's easier for yo
 If you have enabled the whitelist functionality, players can request to join your server. When they try to connect to your server they will
 get a notification that whitelist is enabled. If they are not on that list, they can request access.
 Any request will appear in this list and you are able to approve requests or deny them from here. Approving a request means it will automatically
-insert their username and IP into the whitelist tab.
+insert their username into the whitelist tab, with the IP they applied from as its comment.
+One address can have at most 3 applications waiting, and the list holds at most 100.
 
 ### Tickets
 
@@ -171,7 +173,7 @@ This section explains what the port range does per port.
 | 1757 | UDP | GamePort | Runs all the communication of your clients to your server and is the backbone of all network syncing. Hard requirement. |
 | 1758 | TCP | ServerConsolePort | Legacy port used for server console, repurposed to port 1762. Now obsolete. |
 | 1759 | TCP | ServerLoggingPort | Legacy port used for server logging, repurposed to port 1762. Now obsolete. |
-| 1760 | TCP | WebsocketPort | Legacy port used for web socket commands, repurposed to port 1762. Now obsolete. |
+| 1760 | TCP | WebsocketPort | The server console. TavernKeeper and the Remote Console connect here with the console token. Optional: only needed to use them from outside your network. |
 | 1761 | TCP | WebServerThread | Sends the terrain data cache of the forest to your clients. Without this port clients will not be able to render the terrain of the forest on your server. While not a hard requirement, it kind of is. |
 | 1762 | TCP | auth-overlay | A homebrew addon port for The Modding Tavern. This runs the authentication and security protocols for your server. Also a hard requirement. |
 
@@ -180,6 +182,18 @@ This section explains what the port range does per port.
 Since there is no central authentication (we are not linked to Alta), a homebrew solution was developed to secure admin access.
 For people to access your console or TavernKeeper remotely, they need access to your console token.
 Do not share this token lightly as it will essentially make someone admin over your server!
+
+### Setup button
+
+Installs Patch, MelonLoader and TavernLib, in that order. "Automatic Setup" does all three, or you can install, update or repair each row yourself.
+The button flashes while one of them is missing, outdated or damaged.
+MelonLoader is pinned to v0.7.3 Open-Beta, the version mods need: any other version counts as outdated, and the launcher offers to replace it when it starts.
+If a download keeps failing, Setup uses the copy in the "Patch" folder when it can, and offers step-by-step instructions to install it by hand.
+
+### Mod Manager button
+
+Opens the Mod Manager, where you install, update, disable and remove mods. The button shows a count when installed mods have updates, are damaged, have been replaced or withdrawn, or don't work with another enabled mod.
+See [Mods](page:mods).
 
 ### Archive log button
 
@@ -194,7 +208,8 @@ Be very careful enabling any addons that don't come preshipped with the official
 
 ### Wipe Cache button
 
-TavernLauncher tracks certain data on what you've already clicked and read. If you're having severe trouble you can click this to start fresh.
+Deletes the launcher's saved settings (game path, username, last server, toggles) and closes it, so it starts fresh. If you're having severe trouble you can click this.
+Your added mod sources and pinned mods are saved there too, so they are lost. Tokens, the patch and installed mods are not touched.
 
 ### Enhanced Debugging
 
@@ -220,8 +235,9 @@ Enabling this check will load the gameworld as the tutorial scene when the serve
 ### Check Server button
 
 This button can be clicked to probe the status of a server to make sure it's up and to see whether it has a password/whitelist or not.
+It also shows how many mods the server runs, with a "Sync Mods" button that matches your mods to the server without joining. See [Mods](page:mods).
 
 
 ### Main Menu button
 
-This button shows up once TavernEssentials is installed (from the Mods window). It launches the game into its own main menu instead of joining a server, and the TavernEssentials server boards there let you browse and join servers from inside the game. It uses your username and platform the same way Join Server does.
+This button shows up once TavernEssentials is installed (Mod Manager → Get Mods). It launches the game into its own main menu instead of joining a server, and the TavernEssentials server boards there let you browse and join servers from inside the game. It uses your username and platform the same way Join Server does.
