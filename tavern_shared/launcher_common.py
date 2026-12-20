@@ -66,6 +66,13 @@ class LauncherCommon:
     def _mod_manager_kwargs(self):
         return {}
 
+    def _show_setup(self, exe, install_melonloader=False):
+        """Opens Setup and returns it, or None if it can't open now."""
+        return SetupWindow(
+            self, exe, on_status_change=self._refresh_setup_alert,
+            on_installed=self._on_setup_installed, install_melonloader=install_melonloader,
+            **self._setup_window_kwargs())
+
     def _alert_probe(self, game_dir):
         """Run on the alert's worker; the result goes to _alert_probe_done."""
         return None
@@ -189,10 +196,7 @@ class LauncherCommon:
             if install_melonloader:
                 self._setup_win.install_melonloader_when_checked()
             return
-        self._setup_win = SetupWindow(
-            self, exe, on_status_change=self._refresh_setup_alert,
-            on_installed=self._on_setup_installed, install_melonloader=install_melonloader,
-            **self._setup_window_kwargs())
+        self._setup_win = self._show_setup(exe, install_melonloader)
 
     def _on_setup_installed(self):
         self._mods_written()
