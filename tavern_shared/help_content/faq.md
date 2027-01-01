@@ -28,7 +28,7 @@ Most often this means one of two things:
 Sometimes Windows reports "Success" when you run Setup - even though it didn't actually succeed.
 This is because some machines don't trust the copy/paste operations we're doing automatically.
 
-If a step in the Setup window fails, it offers an "Install ... manually…" button with step-by-step instructions for that step.
+If a step in Setup fails, it offers an "Install ... manually…" button with step-by-step instructions for that step.
 If your machine reported success but you still end up in the main menu, it's a good idea to manually do the below:
 
 - Open the "Patch" folder that came with the .zip you downloaded
@@ -44,7 +44,7 @@ If your machine reported success but you still end up in the main menu, it's a g
 - Place this .zip file in this directory: `C:\Games\Alta\A Township Tale` and extract it
 - You should now have a "MelonLoader" folder inside the same folder as your "A Township Tale.exe" executable
 
-Congratulations, you've now manually done what the Setup window tried to do for you!
+Congratulations, you've now manually done what Setup tried to do for you!
 Optional mods aren't part of this. Install them from the "Mod Manager" once Setup is done (see [Mods](page:mods)).
 
 ## The launcher asks me to install MelonLoader v0.7.3
@@ -52,7 +52,7 @@ Optional mods aren't part of this. Install them from the "Mod Manager" once Setu
 Mods need MelonLoader v0.7.3 Open-Beta. MelonLoader v0.7.4 stops mods from loading, so the launcher sticks to v0.7.3 and never updates MelonLoader past it.
 If your game has any other version, the launcher asks when it starts, and again when you install mods from the Mod Manager.
 Click yes (close the game first if it's running) and Setup replaces it with v0.7.3. Your mods, settings and logs are kept.
-If you said no, the Setup button keeps flashing until you click Install on the MelonLoader row.
+If you said no, the launcher keeps marking Setup as needing attention until you click Install on the MelonLoader row.
 
 ## Installing MelonLoader/TavernLib takes x time, is this normal?
 
@@ -68,7 +68,7 @@ Whenever you see webcalls failing towards `*.alta.com` URL's, they aren't actual
 If you are in fact experiencing trouble connecting to servers after freshly installing everything, refer to the above questions
 regarding manually patching/modding your game. Likely your Windows install didn't fully allow the automatic process.
 
-## Token button is flashing
+## "Account token help" is flashing
 
 This button will flash until you've acknowledged it at least once.
 This button explains how tokens are used to connect to a private server, and that you are responsible for keeping it safe yourself.

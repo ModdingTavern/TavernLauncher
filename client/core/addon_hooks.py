@@ -1,10 +1,12 @@
 """Optional client add-on hooks, registered before ClientLauncher is created.
 
-Buttons are placed by key, never by their text. Built-in keys: setup and
-mod_manager (row "mods"); saved, community, tickets, remote_console and
-tavernkeeper (row "servers"); check, join and menu (the main row). An
-addon's own key works as an after= target for the next addon.
-launcher.button(key) returns any of these buttons once the window exists.
+An addon's buttons go in one of three places: row "mods", under Mod Manager
+in Setup & Tools; row "servers", in World & server tools on the same page; and
+register_main_button's, on Play under Check server. after= names another
+addon's button to follow in the same place; anything else goes at the end.
+launcher.button(key) returns any button once the window exists, an addon's or
+one of the built-in setup, mod_manager, saved, community, tickets,
+remote_console, tavernkeeper, check, join and menu.
 register_app_ready(fn) calls fn(launcher) once the window is fully built.
 """
 from tavern_shared.app_ready import register_app_ready  # noqa: F401  (re-exported for addons)
@@ -14,15 +16,12 @@ _before_launch = {}
 
 
 def register_launcher_action(key, label, callback, after=None, row="servers"):
-    """callback(launcher). A small button, at the end of its row unless
-    after= names a button in that row. row is "servers" (under Destination)
-    or "mods" (beside Setup and Mod Manager)."""
+    """callback(launcher). A button in Setup & Tools, where row says."""
     _actions[key] = (label, callback, row, after)
 
 
 def register_main_button(key, label, command, after=None):
-    """command(launcher). A big button in the row with Check Server and
-    Join Server, at the end unless after= names one there."""
+    """command(launcher). A button on Play, under Check server."""
     _main_buttons[key] = (label, command, after)
 
 
@@ -48,36 +47,31 @@ def _guarded(key, fn, launcher):
 
 def build_launcher_actions(launcher):
     """Makes every addon button, then packs each one after its target once
-    that target is in place. A target that is missing, hidden or in another
-    row puts the button at the end of its own row."""
-    from tavern_shared.theme import _btn
+    that target is in place. A target that is missing or in another place puts
+    the button at the end of its own."""
+    from client.core.dashboard.widgets import button
     rows, named = launcher._button_rows, launcher._named_buttons
     todo = []
     for key, (label, callback, row, after) in list(_actions.items()):
-        b = _btn(rows.get(row, rows["servers"]), label, _guarded(key, callback, launcher),
-                 font=("Segoe UI", 9), pady=5, padx=10)
-        todo.append((key, b, after, {"side": "left", "padx": (6, 0)}))
+        todo.append((key, button(rows.get(row, rows["servers"]), label, _guarded(key, callback, launcher),
+                                 compact=True), after))
     for key, (label, command, after) in list(_main_buttons.items()):
-        b = _btn(rows["main"], label, _guarded(key, command, launcher),
-                 font=("Georgia", 12, "bold"), pady=14)
-        todo.append((key, b, after, {"side": "left", "fill": "x", "expand": True, "padx": (4, 0)}))
-    for key, b, _, _ in todo:
+        todo.append((key, button(rows["main"], label, _guarded(key, command, launcher), compact=True), after))
+    for key, b, _ in todo:
         named.setdefault(key, b)
     while todo:
         placed = False
         for item in list(todo):
-            key, b, after, opts = item
+            key, b, after = item
             target = named.get(after) if after else None
-            if after and (target is None or target.master is not b.master):
+            if after and (target is None or target.master is not b.master or not target.winfo_manager()):
                 continue
-            if target is not None and target.winfo_manager() != "pack":
-                continue
-            b.pack(after=target, **opts) if target is not None else b.pack(**opts)
+            b.pack(fill="x", pady=(5, 0), after=target)
             todo.remove(item)
             placed = True
         if not placed:
-            for key, b, _, opts in todo:
-                b.pack(**opts)
+            for key, b, _ in todo:
+                b.pack(fill="x", pady=(5, 0))
             break
 
 

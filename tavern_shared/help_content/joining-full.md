@@ -40,7 +40,7 @@ repository.
 ## Pointing TavernLauncher to your game
 
 In order for TavernLauncher to be able to make changes to your game, it has to know where it lives! <br>
-Click the "Browse" button and select the .exe file in this location: <br>
+Open "Setup & Tools", click "Browse for the game" and select the .exe file in this location: <br>
 `C:\Games\Alta\A Township Tale\A Township Tale.exe`
 
 If you installed the game in another directory, point it to the .exe in that folder!
@@ -50,21 +50,21 @@ If you installed the game in another directory, point it to the .exe in that fol
 To ensure private servers were possible, a few patches and mods are needed to your base game files. <br>
 TavernLauncher has this process built-in to simplify it as much as possible for you. <br>
 
-Inside of the application, you will notice the "Setup" button is flashing (if you haven't set up already). <br>
-Click "Setup", then click "Automatic Setup". This installs the following, in order:
+If you haven't set up already, "Setup & Tools" says "Setup needs attention". <br>
+Click "Setup" there, then click "Automatic Setup". This installs the following, in order:
 
 - **Patch** — Prepares your game files for connecting to private servers by modding some code.
 - **MelonLoader** — This is the modding platform that will inject all the mods into your game, this is the base requirement for all changes. This is a 3rd party application not managed by us.
 - **TavernLib** — This is the driving power behind The Modding Tavern and contains the needed bridges to restore private servers.
 
 You can also click "Install" on each row yourself, in that order. If a download keeps failing (some networks and antivirus block it),
-the Setup window offers step-by-step instructions to do it in your browser instead.
+Setup offers step-by-step instructions to do it in your browser instead.
 
-That's it. If the Setup button has stopped flashing you should be on the latest versions of everything that's needed.
+That's it. If "Setup needs attention" is gone you should be on the latest versions of everything that's needed.
 
 ### Optional mods
 
-Install optional mods from "Mod Manager" → "Get Mods".
+Install optional mods from "Setup & Tools" → "Mod Manager" → "Get Mods".
 When you join a server, the launcher first matches your mods to the server's. See [Mods](page:mods).
 
 ## Essentials
@@ -91,7 +91,7 @@ This makes it easier for the playerbase to find your server.
 Please note that this is an optional service that may disappear at some point in the future - but it is important to note that this
 is not required to run the servers at all.
 
-Simply click "Community Servers" to open the list of published servers.
+Simply click "Community servers" on the Play page to open the list of published servers.
 Select any entry in the list and click "Connect" in the bottom right.
 This will fill in all the needed server information automatically.
 Simply click "Join Server" and the game will launch!
@@ -100,7 +100,7 @@ Simply click "Join Server" and the game will launch!
 
 #### Self Hosting
 
-If you are hosting the server yourself, simply leave the "Destination" field empty.
+If you are hosting the server yourself, simply leave the "Server address" field empty.
 Click "Join Server" and it will automatically attempt to join your own server (if it's running).
 
 #### Gather the server information
@@ -108,7 +108,7 @@ Click "Join Server" and it will automatically attempt to join your own server (i
 If your friend is hosting the server, he has to give you the following information: <br>
 - The public IP of the machine hosting his server
 
-Simply grab this IP (e.g. `154.25.48.65`) and put it into the "Destination" field on the client. <br>
+Simply grab this IP (e.g. `154.25.48.65`) and put it into the "Server address" field on the client. <br>
 Click "Join Server" to join it.
 
 ## Conclusion
