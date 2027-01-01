@@ -70,7 +70,7 @@ class ServerLauncher(LauncherCommon, tk.Tk):
         # thing worth resizing for, so let the whole window resize.
         self.resizable(True, True)
         self.geometry("560x760")  # placeholder; resized to fit content below
-        _set_window_icon(self)
+        _set_window_icon(self, "server.ico")
         # Guarded rather than called unconditionally -- ttk.Style() is a
         # single global object shared across the whole app, and
         # unconditionally re-invoking theme_use() every time any window
