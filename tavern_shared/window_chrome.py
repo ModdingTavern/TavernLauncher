@@ -114,10 +114,10 @@ def _enable_dark_titlebar(window):
         pass
 
 
-def _set_window_icon(root):
+def _set_window_icon(root, icon_filename="tavern_icon.ico"):
     if not _ICON_B64: return
     try:
-        tmp = os.path.join(tempfile.gettempdir(), "tavern_icon.ico")
+        tmp = os.path.join(tempfile.gettempdir(), icon_filename)
         with open(tmp, "wb") as f: f.write(base64.b64decode(_ICON_B64))
         root.iconbitmap(tmp)
         if root.master is None:

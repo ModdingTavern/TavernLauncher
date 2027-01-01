@@ -86,7 +86,7 @@ class ClientLauncher(LauncherCommon, tk.Tk):
         # space is available instead of being locked to one fixed height.
         self.resizable(True, True)
         self.geometry("540x820")  # placeholder; resized to fit content below
-        _set_window_icon(self)
+        _set_window_icon(self, "launcher.ico")
         # Guarded rather than called unconditionally -- ttk.Style() is a
         # single global object shared across the whole app, and
         # unconditionally re-invoking theme_use() every time any window
